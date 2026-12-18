@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BetterEAMS
 // @namespace    https://github.com/henryli/bettereams
-// @version      0.9.26
+// @version      0.10.0
 // @description  Improve ShanghaiTech EAMS course search, filtering, layout, favorites, and schedule conflict checks.
 // @author       BetterEAMS
 // @homepageURL  https://github.com/Maotechh/BetterEAMS
@@ -21,7 +21,7 @@
   "use strict";
 
   const APP_ID = "better-eams";
-  const APP_VERSION = "0.9.26";
+  const APP_VERSION = "0.10.0";
   const STORAGE_KEY = `${APP_ID}:state:v1`;
   const FAVORITES_KEY = `${APP_ID}:favorites:v1`;
   const PLANS_KEY = `${APP_ID}:plans:v1`;
@@ -116,11 +116,19 @@
     hideConflict: false,
     onlyPlanGaps: false,
     showStagedOnTimetable: false,
+    showEmptyWeekends: false,
+    ignoredPlanGroups: [],
+    theme: "light",
+    filtersOpen: false,
     sort: "relevance",
     collapsed: false
   };
 
-  const state = { ...DEFAULT_STATE, ...readJson(STORAGE_KEY, {}) };
+  const state = {
+    ...DEFAULT_STATE,
+    ...readJson(STORAGE_KEY, {}),
+    ignoredPlanGroups: uniqueValues(readJson(STORAGE_KEY, {})?.ignoredPlanGroups || [])
+  };
   let favorites = new Set(readJson(FAVORITES_KEY, []));
   let planStore = normalizePlanStore(readJson(PLANS_KEY, null));
   let apiTemplates = readJson(API_TEMPLATES_KEY, []);
@@ -143,16 +151,57 @@
   let originalSearchResetTimer = null;
   let previewLessonId = "";
   let hoveredTimetableBlock = null;
+  let hoveredTimetablePopoverEl = null;
+  let pinnedTimetableBlockKey = "";
   let pinnedTimetableOverflowGroups = new Set();
+  let timetablePopoverContentMap = new Map();
+  let rosterOpen = false;
+  let measuredTimetableRowHeight = TIMETABLE_ROW_HEIGHT;
+  let timetableResizeObserver = null;
+  let themeMediaQuery = null;
   const pendingMutations = new Set();
 
   if (window.top !== window.self || document.getElementById(`${APP_ID}-panel`)) return;
 
   ready(init);
 
+  function resolvedThemeMode(mode = state.theme) {
+    if (mode === "dark" || mode === "light") return mode;
+    return window.matchMedia?.("(prefers-color-scheme: dark)")?.matches ? "dark" : "light";
+  }
+
+  function applyTheme(mode = state.theme) {
+    const resolved = resolvedThemeMode(mode);
+    document.documentElement.dataset.beamsTheme = resolved;
+    document.documentElement.dataset.beamsThemePref = ["light", "dark", "auto"].includes(mode) ? mode : "light";
+    const btn = panel?.querySelector('[data-action="cycleTheme"]');
+    if (btn) {
+      const labelMap = { light: "浅色", dark: "深色", auto: "自动" };
+      const iconMap = { light: "☀", dark: "☾", auto: "◐" };
+      const pref = document.documentElement.dataset.beamsThemePref;
+      btn.textContent = `${iconMap[pref]} ${labelMap[pref]}`;
+      btn.title = `当前主题：${labelMap[pref]}（点击切换 浅色 / 深色 / 跟随系统）`;
+    }
+  }
+
+  function cycleTheme() {
+    const order = ["light", "dark", "auto"];
+    const next = order[(order.indexOf(state.theme) + 1) % order.length];
+    state.theme = next;
+    saveState();
+    applyTheme(next);
+  }
+
   function init() {
     if (!shouldActivateHelper()) return;
     document.documentElement.dataset.betterEamsVersion = APP_VERSION;
+    applyTheme(state.theme);
+    if (!themeMediaQuery && window.matchMedia) {
+      themeMediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
+      themeMediaQuery.addEventListener?.("change", () => {
+        if (state.theme === "auto") applyTheme("auto");
+      });
+    }
     injectStyles();
     if (isElectionPortalPage()) {
       installElectionPortalHelper();
@@ -224,7 +273,7 @@
     const currentLink = currentPortalEntryLink();
     helper.innerHTML = `
       <div class="beams-portal-main">
-        <strong>BetterEAMS 入口助手 <span>standalone ${escapeHtml(APP_VERSION)}</span></strong>
+        <strong>BetterEAMS 入口助手 <span>v${escapeHtml(APP_VERSION)}</span></strong>
         <span data-role="portal-status">${escapeHtml(currentLink ? "检测到选课入口。旧标签页请优先点“刷新入口并进入”。" : "正在寻找选课入口。")}</span>
       </div>
       <div class="beams-portal-actions">
@@ -306,7 +355,7 @@
     panelNode.innerHTML = `
       <div class="beams-recovery-head">
         <strong>BetterEAMS 检测到 EAMS 没有进入选课页</strong>
-        <span>standalone ${escapeHtml(APP_VERSION)}</span>
+        <span>v${escapeHtml(APP_VERSION)}</span>
       </div>
       <p>${escapeHtml(problem)}</p>
       <div class="beams-recovery-actions">
@@ -510,7 +559,7 @@
 
   function originalPageText() {
     return [...document.body?.querySelectorAll("body > *") || []]
-      .filter((node) => !node.closest(`#${APP_ID}-panel, #${APP_ID}-portal, #${APP_ID}-recovery, .beams-confirm-overlay, .beams-toast`))
+      .filter((node) => !node.closest(`#${APP_ID}-panel, #${APP_ID}-portal, #${APP_ID}-recovery, .beams-confirm-overlay, .beams-dialog, .beams-toast`))
       .map((node) => cleanText(node.textContent || ""))
       .join(" ");
   }
@@ -538,7 +587,7 @@
 
   function planProfileLinkElement() {
     return [...document.querySelectorAll('a[href*="myPlan"]')]
-      .find((item) => !item.closest(`#${APP_ID}-panel, #${APP_ID}-portal, #${APP_ID}-recovery, .beams-confirm-overlay, .beams-toast`));
+      .find((item) => !item.closest(`#${APP_ID}-panel, #${APP_ID}-portal, #${APP_ID}-recovery, .beams-confirm-overlay, .beams-dialog, .beams-toast`));
   }
 
   function planProfileLink() {
@@ -1410,6 +1459,7 @@
       if (!electivePlanGroupMatches(item, gap)) return null;
       return {
         kind: "group",
+        category: gap.category || "",
         priority: planGroupMatchPriority(gap),
         generic: isGenericPlanGroup(gap),
         label: `${gap.category || "培养方案"}差${formatPlanGapMissing(gap)}`,
@@ -1421,7 +1471,10 @@
   }
 
   function curriculumPlanMatches(item) {
-    return Array.isArray(item.planMatches) ? item.planMatches : [];
+    const all = Array.isArray(item.planMatches) ? item.planMatches : [];
+    const ignored = new Set(Array.isArray(state.ignoredPlanGroups) ? state.ignoredPlanGroups : []);
+    if (!ignored.size) return all;
+    return all.filter((match) => !(match.kind === "group" && match.category && ignored.has(match.category)));
   }
 
   function prioritizedCurriculumPlanMatches(matches = []) {
@@ -1547,81 +1600,92 @@
     panel.id = `${APP_ID}-panel`;
     panel.dataset.version = APP_VERSION;
     panel.innerHTML = `
-      <div class="beams-head">
-        <div class="beams-icon" aria-hidden="true">BE</div>
-        <div class="beams-title">
-          <strong>BetterEAMS 课程工作台 <span class="beams-build">standalone ${escapeHtml(APP_VERSION)}</span></strong>
-          <span data-role="summary">正在读取课程...</span>
+      <header class="beams-head">
+        <div class="beams-brand">
+          <div class="beams-title">
+            <h1>BetterEAMS</h1>
+            <span class="beams-head-sep" aria-hidden="true">/</span>
+            <span class="beams-head-sub" data-role="summary">正在读取课程...</span>
+          </div>
+          <span class="beams-version-tag">v${escapeHtml(APP_VERSION)}</span>
         </div>
-        <button type="button" class="beams-mini" data-action="refresh" title="重新扫描页面">刷新</button>
-      </div>
+        <div class="beams-page-meta" data-role="pageMeta" hidden></div>
+        <button type="button" class="beams-mini beams-theme-btn" data-action="cycleTheme" title="切换浅色 / 深色 / 跟随系统"></button>
+        <button type="button" class="beams-mini" data-action="refresh" title="重新扫描页面数据">刷新</button>
+      </header>
       <div class="beams-body">
-        <div class="beams-left-pane">
-          <div class="beams-page-meta" data-role="pageMeta" hidden></div>
+        <aside class="beams-left-pane" aria-label="本周课表与工作区">
           <div class="beams-timetable" data-role="timetable"></div>
           <div class="beams-sandbox-summary" data-role="sandbox"></div>
-        </div>
-        <div class="beams-right-pane">
-          <div class="beams-tools">
-            <strong class="beams-workspace-label">当前工作区</strong>
-            <button type="button" data-action="clearPlan">清空暂存</button>
-            <button type="button" data-action="toggleStagedTimetable">显示暂存叠加</button>
-            <button type="button" class="beams-apply-plan" data-action="applyPlan">按工作区选课</button>
-            <button type="button" data-action="clear">清空筛选</button>
-            <button type="button" data-action="scrollTop">回到顶部</button>
-          </div>
-          <div class="beams-search-row">
-            <input data-control="query" type="search" placeholder="搜课程、老师、拼音、首字母、类别、院系..." autocomplete="off">
-          </div>
-          <div class="beams-controls">
-            ${selectHtml("type", "课程类别")}
-            ${selectHtml("dept", "开课院系")}
-            ${selectHtml("credit", "学分")}
-            ${selectHtml("day", "星期")}
-            ${selectHtml("period", "节次")}
-            ${selectHtml("gradeRecord", "评分方式")}
-            <label class="beams-field">
-              <span>选课状态</span>
-              <select data-control="status">
-                <option value="all">全部</option>
-                <option value="elected">已选</option>
-                <option value="electable">可选</option>
-                <option value="preElect">预选</option>
-              </select>
-            </label>
-            <label class="beams-field">
-              <span>余量</span>
-              <select data-control="availability">
-                <option value="all">全部</option>
-                <option value="available">有余量</option>
-                <option value="full">已满/超员</option>
-                <option value="unknown">未知</option>
-              </select>
-            </label>
-            <label class="beams-field">
-              <span>排序</span>
-              <select data-control="sort">
-                <option value="relevance">相关度</option>
-                <option value="available">余量多</option>
-                <option value="name">课程名</option>
-                <option value="credit">学分</option>
-              </select>
-            </label>
-          </div>
-          <div class="beams-toggles">
-            <label><input data-control="onlyFavorites" type="checkbox"> 只看收藏</label>
-            <label><input data-control="hideConflict" type="checkbox"> 隐藏冲突</label>
-            <label><input data-control="onlyPlanGaps" type="checkbox"> 只看培养方案缺口</label>
+        </aside>
+        <main class="beams-right-pane" aria-label="课程筛选与目录">
+          <div class="beams-right-toolbar">
+            <div class="beams-search-row">
+              <div class="beams-search-box">
+                <input data-control="query" type="search" placeholder="搜课程名、课号、教师、拼音或首字母..." autocomplete="off" aria-label="搜索课程">
+              </div>
+              <label class="beams-sort-inline">
+                <span>排序</span>
+                <select data-control="sort" aria-label="排序方式">
+                  <option value="relevance">相关度</option>
+                  <option value="available">余量多</option>
+                  <option value="name">课程名</option>
+                  <option value="credit">学分</option>
+                </select>
+              </label>
+              <button type="button" class="beams-filter-toggle-btn" data-action="toggleFilters" aria-expanded="${state.filtersOpen ? "true" : "false"}">
+                筛选<span class="beams-filter-count" data-role="filterCount" hidden>0</span>
+              </button>
+              <button type="button" class="beams-clear-btn" data-action="clear" hidden>重置</button>
+            </div>
+            <div class="beams-toggles" role="group" aria-label="快捷筛选">
+              <label class="beams-toggle-pill"><input data-control="onlyFavorites" type="checkbox">只看收藏</label>
+              <label class="beams-toggle-pill"><input data-quick="onlyAvailable" type="checkbox">只看有余量</label>
+              <label class="beams-toggle-pill"><input data-control="hideConflict" type="checkbox">隐藏冲突</label>
+              <label class="beams-toggle-pill"><input data-control="onlyPlanGaps" type="checkbox">方案缺口</label>
+            </div>
+            <div class="beams-active-filters" data-role="activeFilters" hidden></div>
+            <div class="beams-controls-drawer" data-role="filterDrawer" ${state.filtersOpen ? "" : "hidden"}>
+              <div class="beams-controls">
+                ${selectHtml("type", "课程类别")}
+                ${selectHtml("dept", "开课院系")}
+                ${selectHtml("credit", "学分")}
+                ${selectHtml("day", "星期")}
+                ${selectHtml("period", "节次")}
+                ${selectHtml("gradeRecord", "评分方式")}
+                <label class="beams-field">
+                  <span>选课状态</span>
+                  <select data-control="status">
+                    <option value="all">全部</option>
+                    <option value="elected">已选</option>
+                    <option value="electable">可选</option>
+                    <option value="preElect">预选</option>
+                  </select>
+                </label>
+                <label class="beams-field">
+                  <span>余量状态</span>
+                  <select data-control="availability">
+                    <option value="all">全部</option>
+                    <option value="available">有余量</option>
+                    <option value="full">已满/超员</option>
+                    <option value="unknown">未知</option>
+                  </select>
+                </label>
+              </div>
+              <div class="beams-ignored-plan-bar" data-role="ignoredPlanBar" hidden></div>
+            </div>
           </div>
           <div class="beams-empty" data-role="empty" hidden></div>
           <div class="beams-list" data-role="list"></div>
-        </div>
+          <button type="button" class="beams-back-top" data-action="scrollTop" hidden>↑ 回到顶部</button>
+        </main>
       </div>
     `;
 
     document.body.insertBefore(panel, document.body.firstElementChild);
     hideLegacyCourseLists();
     controls = Object.fromEntries([...panel.querySelectorAll("[data-control]")].map((node) => [node.dataset.control, node]));
+    applyTheme(state.theme);
     applyStateToControls();
     bindPanelEvents();
     hideLegacyPageChrome();
@@ -1647,6 +1711,16 @@
     });
 
     panel.addEventListener("change", (event) => {
+      if (event.target.matches('[data-action="switchPlan"]')) {
+        switchActivePlan(event.target.value);
+        return;
+      }
+      if (event.target.matches('[data-quick="onlyAvailable"]')) {
+        state.availability = event.target.checked ? "available" : "all";
+        applyStateToControls();
+        render();
+        return;
+      }
       const control = event.target.closest("[data-control]");
       if (!control) return;
       updateStateFromControl(control);
@@ -1656,25 +1730,71 @@
     panel.addEventListener("mouseover", handleLessonPreviewEnter);
     panel.addEventListener("mouseout", handleLessonPreviewLeave);
     panel.addEventListener("focusin", handleLessonPreviewEnter);
+    panel.addEventListener("focusin", handleTimetableBlockFocusIn);
     panel.addEventListener("focusout", handleLessonPreviewLeave);
     panel.addEventListener("mousemove", handleTimetableBlockHoverMove);
     panel.addEventListener("mouseleave", () => clearLessonPreview());
     panel.addEventListener("mouseleave", clearHoveredTimetableBlock);
 
-    panel.addEventListener("click", (event) => {
-      const block = event.target.closest(".beams-time-course[data-day][data-start-unit][data-end-unit]");
-      if (block && !event.target.closest("[data-action]")) {
-        if (toggleTimetableSlotFilterFromBlock(block, event)) {
-          event.preventDefault();
-          event.stopPropagation();
-          return;
+    const listEl = panel.querySelector('[data-role="list"]');
+    const syncBackTop = () => {
+      const btn = panel?.querySelector('[data-action="scrollTop"]');
+      if (!btn) return;
+      const top = Math.max(listEl?.scrollTop || 0, window.scrollY || 0);
+      btn.hidden = top < 140;
+    };
+    listEl?.addEventListener("scroll", syncBackTop, { passive: true });
+    window.addEventListener("scroll", syncBackTop, { passive: true });
+
+    panel.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") {
+        let handled = false;
+        if (rosterOpen) {
+          rosterOpen = false;
+          renderSandboxSummary(panel?.querySelector('[data-role="sandbox"]'));
+          handled = true;
         }
+        if (pinnedTimetableOverflowGroups.size || pinnedTimetableBlockKey) {
+          pinnedTimetableOverflowGroups.clear();
+          pinnedTimetableBlockKey = "";
+          renderPlanTimetable(panel?.querySelector('[data-role="timetable"]'));
+          handled = true;
+        }
+        if (hoveredTimetableBlock) {
+          clearHoveredTimetableBlock();
+          handled = true;
+        }
+        if (handled) event.stopPropagation();
+        return;
+      }
+      if (event.key === "Enter" || event.key === " ") {
+        const block = event.target.closest(".beams-time-course[data-popover-key]");
+        if (block && !event.target.closest("[data-action]")) {
+          event.preventDefault();
+          togglePinnedTimetableBlock(block);
+        }
+      }
+    });
+
+    panel.addEventListener("click", (event) => {
+      if (rosterOpen && !event.target.closest('[data-role="sandbox"]')) {
+        rosterOpen = false;
+        renderSandboxSummary(panel?.querySelector('[data-role="sandbox"]'));
+      }
+
+      const block = event.target.closest(".beams-time-course[data-popover-key]");
+      if (block && !event.target.closest("[data-action]") && !event.target.closest(".beams-timetable-popover")) {
+        event.preventDefault();
+        event.stopPropagation();
+        togglePinnedTimetableBlock(block);
+        return;
       }
 
       const button = event.target.closest("[data-action]");
       if (!button) {
-        if (pinnedTimetableOverflowGroups.size && !event.target.closest(".beams-time-group")) {
+        if ((pinnedTimetableOverflowGroups.size || pinnedTimetableBlockKey) && !event.target.closest(".beams-time-group") && !event.target.closest(".beams-timetable-popover")) {
           pinnedTimetableOverflowGroups.clear();
+          pinnedTimetableBlockKey = "";
           renderPlanTimetable(panel?.querySelector('[data-role="timetable"]'));
         }
         return;
@@ -1682,41 +1802,131 @@
       event.preventDefault();
       event.stopPropagation();
       const action = button.dataset.action;
-      const id = button.closest("[data-lesson-id]")?.dataset.lessonId;
+      const id = button.closest("[data-lesson-id]")?.dataset.lessonId || button.dataset.lessonId;
 
+      if (action === "cycleTheme") {
+        cycleTheme();
+      }
       if (action === "refresh") {
         curriculumPlanLoaded = false;
         curriculumPlanError = "";
         refreshLessons();
       }
       if (action === "pickSlot") {
+        pinnedTimetableBlockKey = "";
+        pinnedTimetableOverflowGroups.clear();
         toggleTimetableSlotFilter(button.dataset.day, button.dataset.period);
       }
+      if (action === "closeTimetablePopover") {
+        pinnedTimetableBlockKey = "";
+        pinnedTimetableOverflowGroups.clear();
+        hideFloatingTimetablePopover();
+        renderPlanTimetable(panel?.querySelector('[data-role="timetable"]'));
+      }
+      if (action === "toggleWeekends") {
+        state.showEmptyWeekends = !state.showEmptyWeekends;
+        saveState();
+        renderPlanTimetable(panel?.querySelector('[data-role="timetable"]'));
+      }
+      if (action === "toggleFilters") {
+        state.filtersOpen = !state.filtersOpen;
+        saveState();
+        syncWorkspaceToolStates();
+      }
+      if (action === "removeFilter") {
+        removeSingleFilter(button.dataset.filterKey);
+      }
+      if (action === "ignorePlanGroup") {
+        ignorePlanGroupCategory(button.dataset.planGroup);
+      }
+      if (action === "unignorePlanGroup") {
+        unignorePlanGroupCategory(button.dataset.planGroup);
+      }
+      if (action === "clearIgnoredPlanGroups") {
+        state.ignoredPlanGroups = [];
+        render();
+      }
+      if (action === "toggleRoster") {
+        rosterOpen = !rosterOpen;
+        renderSandboxSummary(panel?.querySelector('[data-role="sandbox"]'));
+      }
+      if (action === "newPlan") createNewPlan();
+      if (action === "renamePlan") renameCurrentPlan();
+      if (action === "deletePlan") deleteCurrentPlan();
       if (action === "toggleStagedTimetable") toggleStagedTimetableVisibility();
       if (action === "clear") clearFilters();
       if (action === "clearPlan") clearActivePlan();
       if (action === "applyPlan") applyActivePlanToEams();
       if (action === "scrollTop") {
-        const listNode = panel.querySelector('[data-role="list"]');
-        if (listNode) {
-          listNode.scrollTo({ top: 0, behavior: "smooth" });
+        if (listEl && listEl.scrollTop > 0) {
+          listEl.scrollTo({ top: 0, behavior: "smooth" });
         } else {
           window.scrollTo({ top: 0, behavior: "smooth" });
         }
       }
       if (action === "favorite" && id) toggleFavorite(id);
-      if (action === "planToggle" && id) toggleLessonInActivePlan(id);
+      if (action === "planToggle" && id) {
+        pinnedTimetableBlockKey = "";
+        toggleLessonInActivePlan(id);
+      }
+      if (action === "openCourseBench" && id) openCourseBenchForLesson(id);
       if (action === "locate" && id) locateOriginalRow(id);
-      if (action === "toggleOverflowGroup") togglePinnedTimetableOverflow(button.dataset.groupId);
-      if (action === "focusLesson" && (button.dataset.lessonId || id)) {
-        focusLessonCard(button.dataset.lessonId || id);
+      if (action === "toggleOverflowGroup") togglePinnedTimetableOverflow(button.dataset.groupId, button);
+      if (action === "focusLesson" && id) {
+        rosterOpen = false;
+        pinnedTimetableBlockKey = "";
         if (pinnedTimetableOverflowGroups.size) {
           pinnedTimetableOverflowGroups.clear();
-          renderPlanTimetable(panel?.querySelector('[data-role="timetable"]'));
         }
+        renderPlanTimetable(panel?.querySelector('[data-role="timetable"]'));
+        focusLessonCard(id);
       }
-      if (action === "origin" && id) triggerOriginalAction(id, button.dataset.originIndex, button.dataset.originKind);
+      if (action === "origin" && id) {
+        pinnedTimetableBlockKey = "";
+        triggerOriginalAction(id, button.dataset.originIndex, button.dataset.originKind);
+      }
     });
+  }
+
+  function ignorePlanGroupCategory(category) {
+    const clean = asText(category);
+    if (!clean) return;
+    state.ignoredPlanGroups = uniqueValues([...(state.ignoredPlanGroups || []), clean]);
+    toast(`已隐藏「${clean}」缺口提示，可在筛选抽屉恢复。`);
+    render();
+  }
+
+  function unignorePlanGroupCategory(category) {
+    const clean = asText(category);
+    state.ignoredPlanGroups = (state.ignoredPlanGroups || []).filter((item) => item !== clean);
+    render();
+  }
+
+  function openCourseBenchForLesson(id) {
+    const item = lessonById(id);
+    if (!item) return;
+    const rawCode = asText(item.code || item.no || "").replace(/\.\d+$/, "");
+    const searchTerm = rawCode || asText(item.name);
+    if (searchTerm && navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(searchTerm).catch(() => {});
+    }
+    window.open("https://coursebench.org/", "_blank", "noopener,noreferrer");
+    toast(searchTerm ? `已复制「${searchTerm}」并打开 CourseBench，可直接粘贴搜索` : "已打开 CourseBench 评课平台");
+  }
+
+  function removeSingleFilter(key) {
+    if (key === "slot") {
+      state.day = "";
+      state.period = "";
+    } else if (key === "status" || key === "availability") {
+      state[key] = "all";
+    } else if (key === "onlyFavorites" || key === "hideConflict" || key === "onlyPlanGaps") {
+      state[key] = false;
+    } else if (Object.prototype.hasOwnProperty.call(state, key)) {
+      state[key] = "";
+    }
+    applyStateToControls();
+    render();
   }
 
   function handleLessonPreviewEnter(event) {
@@ -1733,13 +1943,45 @@
     clearLessonPreview(card.dataset.lessonId);
   }
 
+  function togglePinnedTimetableBlock(block) {
+    const key = block?.dataset.popoverKey || "";
+    if (!key) return;
+    pinnedTimetableOverflowGroups.clear();
+    if (pinnedTimetableBlockKey === key) {
+      pinnedTimetableBlockKey = "";
+      hideFloatingTimetablePopover();
+    } else {
+      pinnedTimetableBlockKey = key;
+      const html = timetablePopoverContentMap.get(key);
+      if (html) showFloatingTimetablePopover(block, html, true);
+    }
+    panel?.querySelectorAll(".beams-time-course.is-pinned-block").forEach((node) => {
+      node.classList.toggle("is-pinned-block", node.dataset.popoverKey === pinnedTimetableBlockKey);
+    });
+  }
+
   function handleTimetableBlockHoverMove(event) {
+    if (event.target.closest?.(".beams-timetable-popover")) return;
+    if (pinnedTimetableBlockKey) return;
+    const overflowBtn = event.target.closest?.(".beams-time-overflow-toggle");
+    if (overflowBtn) {
+      showTimetableOverflowPopover(overflowBtn.dataset.groupId, overflowBtn);
+      return;
+    }
     const block = event.target.closest?.(".beams-time-course[data-lesson-id]");
     if (!block || !panel?.contains(block) || block.classList.contains("is-preview")) {
-      clearHoveredTimetableBlock();
+      if (!pinnedTimetableOverflowGroups.size) clearHoveredTimetableBlock();
       return;
     }
     setHoveredTimetableBlock(block);
+  }
+
+  function handleTimetableBlockFocusIn(event) {
+    if (pinnedTimetableBlockKey) return;
+    const block = event.target.closest?.(".beams-time-course[data-lesson-id]");
+    if (block && panel?.contains(block) && !block.classList.contains("is-preview")) {
+      setHoveredTimetableBlock(block);
+    }
   }
 
   function setHoveredTimetableBlock(block) {
@@ -1747,12 +1989,19 @@
     clearHoveredTimetableBlock();
     hoveredTimetableBlock = block;
     hoveredTimetableBlock.classList.add("is-hovered-direct");
+    if (!pinnedTimetableOverflowGroups.size && !pinnedTimetableBlockKey) {
+      const popKey = block.dataset.popoverKey || "";
+      const html = popKey ? timetablePopoverContentMap.get(popKey) : "";
+      if (html) showFloatingTimetablePopover(block, html, false);
+    }
   }
 
   function clearHoveredTimetableBlock() {
-    if (!hoveredTimetableBlock) return;
-    hoveredTimetableBlock.classList.remove("is-hovered-direct");
-    hoveredTimetableBlock = null;
+    if (hoveredTimetableBlock) {
+      hoveredTimetableBlock.classList.remove("is-hovered-direct");
+      hoveredTimetableBlock = null;
+    }
+    if (!pinnedTimetableOverflowGroups.size && !pinnedTimetableBlockKey) hideFloatingTimetablePopover();
   }
 
   function setLessonPreview(id) {
@@ -1846,6 +2095,7 @@
     for (const [name, control] of Object.entries(controls)) {
       if (control.type === "checkbox") {
         control.checked = Boolean(state[name]);
+        control.closest(".beams-toggle-pill")?.classList.toggle("is-checked", Boolean(state[name]));
       } else {
         control.value = state[name] ?? "";
       }
@@ -1855,6 +2105,9 @@
   function updateStateFromControl(control) {
     const name = control.dataset.control;
     state[name] = control.type === "checkbox" ? control.checked : control.value;
+    if (control.type === "checkbox") {
+      control.closest(".beams-toggle-pill")?.classList.toggle("is-checked", Boolean(state[name]));
+    }
     saveState();
   }
 
@@ -1878,6 +2131,24 @@
     state[name] = select.value;
   }
 
+  function activeFilterChips() {
+    const chips = [];
+    if (state.query) chips.push({ key: "query", label: `搜索: ${state.query}` });
+    if (state.type) chips.push({ key: "type", label: `类别: ${state.type}` });
+    if (state.dept) chips.push({ key: "dept", label: `院系: ${state.dept}` });
+    if (state.credit) chips.push({ key: "credit", label: `${state.credit} 学分` });
+    if (state.day && state.period) chips.push({ key: "slot", label: `${state.day} 第${state.period}节` });
+    else if (state.day) chips.push({ key: "day", label: state.day });
+    else if (state.period) chips.push({ key: "period", label: `第${state.period}节` });
+    if (state.gradeRecord) chips.push({ key: "gradeRecord", label: state.gradeRecord });
+    if (state.status !== "all") chips.push({ key: "status", label: `状态: ${selectedOptionLabel("status")}` });
+    if (state.availability !== "all") chips.push({ key: "availability", label: `余量: ${selectedOptionLabel("availability")}` });
+    if (state.onlyFavorites) chips.push({ key: "onlyFavorites", label: "只看收藏" });
+    if (state.hideConflict) chips.push({ key: "hideConflict", label: "隐藏冲突" });
+    if (state.onlyPlanGaps) chips.push({ key: "onlyPlanGaps", label: "方案缺口" });
+    return chips;
+  }
+
   function render() {
     clearLessonPreview();
     saveState();
@@ -1895,11 +2166,11 @@
     renderSandboxSummary(sandboxNode);
     renderPlanTimetable(timetableNode);
     emptyNode.hidden = filtered.length > 0;
-    emptyNode.textContent = lessons.length ? "没有符合条件的课程。" : "当前页面还没有检测到课程数据。请进入 EAMS 选课/课程搜索页面后点刷新。";
+    emptyNode.textContent = lessons.length ? "没有符合当前筛选条件的课程。" : "当前页面还没有检测到课程数据。请进入 EAMS 选课/课程搜索页面后点刷新。";
     listNode.innerHTML = filtered.slice(0, 300).map(cardHtml).join("");
 
     if (filtered.length > 300) {
-      listNode.insertAdjacentHTML("beforeend", `<div class="beams-limit">已显示前 300 条，请继续缩小筛选条件。</div>`);
+      listNode.insertAdjacentHTML("beforeend", `<div class="beams-limit">当前匹配 ${filtered.length} 门，已显示前 300 条，可继续筛选缩小范围。</div>`);
     }
     markOriginalRows(filtered);
     hideLegacyCourseLists();
@@ -1908,36 +2179,76 @@
   }
 
   function syncWorkspaceToolStates() {
-    const button = panel?.querySelector('[data-action="toggleStagedTimetable"]');
-    if (!button) return;
-    const visible = Boolean(state.showStagedOnTimetable);
-    button.textContent = visible ? "隐藏暂存叠加" : "显示暂存叠加";
-    button.classList.toggle("is-staged-visibility-active", visible);
-    button.title = visible ? "暂存课程正在课表里按重叠分栏显示" : "把暂存课程加入课表的分栏叠加视图";
+    if (!panel) return;
+    const chips = activeFilterChips();
+    const drawerKeys = ["type", "dept", "credit", "day", "period", "gradeRecord", "status", "availability"];
+    const drawerActiveCount = drawerKeys.filter((k) => (k === "status" || k === "availability" ? state[k] !== "all" : Boolean(state[k]))).length;
+
+    const toggleBtn = panel.querySelector('[data-action="toggleFilters"]');
+    const drawerEl = panel.querySelector('[data-role="filterDrawer"]');
+    const countEl = panel.querySelector('[data-role="filterCount"]');
+    const clearBtn = panel.querySelector('[data-action="clear"]');
+    const activeFiltersEl = panel.querySelector('[data-role="activeFilters"]');
+    const ignoredBarEl = panel.querySelector('[data-role="ignoredPlanBar"]');
+
+    if (drawerEl) drawerEl.hidden = !state.filtersOpen;
+    if (toggleBtn) {
+      toggleBtn.setAttribute("aria-expanded", state.filtersOpen ? "true" : "false");
+      toggleBtn.classList.toggle("is-active", Boolean(state.filtersOpen || drawerActiveCount > 0));
+    }
+    if (countEl) {
+      countEl.hidden = drawerActiveCount === 0;
+      countEl.textContent = String(drawerActiveCount);
+    }
+    if (clearBtn) clearBtn.hidden = chips.length === 0;
+    if (activeFiltersEl) {
+      activeFiltersEl.hidden = chips.length === 0;
+      activeFiltersEl.innerHTML = chips.map((chip) => `
+        <button type="button" class="beams-filter-chip" data-action="removeFilter" data-filter-key="${escapeHtml(chip.key)}" title="点击移除此筛选">
+          <span>${escapeHtml(chip.label)}</span>
+          <span class="beams-chip-x" aria-hidden="true">×</span>
+        </button>
+      `).join("");
+    }
+    if (ignoredBarEl) {
+      const ignored = Array.isArray(state.ignoredPlanGroups) ? state.ignoredPlanGroups : [];
+      ignoredBarEl.hidden = ignored.length === 0;
+      ignoredBarEl.innerHTML = ignored.length ? `
+        <span>已隐藏方向缺口：</span>
+        ${ignored.map((group) => `
+          <button type="button" class="beams-ignored-chip" data-action="unignorePlanGroup" data-plan-group="${escapeHtml(group)}" title="恢复显示「${escapeHtml(group)}」缺口">
+            ${escapeHtml(group)} <span aria-hidden="true">×</span>
+          </button>
+        `).join("")}
+        ${ignored.length > 1 ? '<button type="button" class="beams-ignored-reset" data-action="clearIgnoredPlanGroups">全部恢复</button>' : ""}
+      ` : "";
+    }
+    const quickAvail = panel.querySelector('[data-quick="onlyAvailable"]');
+    if (quickAvail) {
+      quickAvail.checked = state.availability === "available";
+      quickAvail.closest(".beams-toggle-pill")?.classList.toggle("is-checked", quickAvail.checked);
+    }
+    for (const control of Object.values(controls)) {
+      if (control?.type === "checkbox") {
+        control.closest(".beams-toggle-pill")?.classList.toggle("is-checked", Boolean(control.checked));
+      }
+    }
+
+    const stagedBtn = panel.querySelector('[data-action="toggleStagedTimetable"]');
+    if (stagedBtn) {
+      const visible = Boolean(state.showStagedOnTimetable);
+      stagedBtn.textContent = visible ? "隐藏暂存" : "叠加暂存";
+      stagedBtn.classList.toggle("is-staged-visibility-active", visible);
+      stagedBtn.title = visible ? "暂存课程正在课表里分栏显示" : "把暂存课程加入课表的分栏视图";
+    }
   }
 
   function summaryText(filteredCount, totalCount) {
-    const parts = [`${filteredCount} / ${totalCount} 门课程`];
-    const filters = activeFilterLabels();
-    if (filters.length) parts.push(filters.join(" · "));
-    return parts.join(" · ");
+    return `${filteredCount} / ${totalCount} 门课程`;
   }
 
   function activeFilterLabels() {
-    const labels = [];
-    if (state.query) labels.push(`搜索：${state.query}`);
-    if (state.type) labels.push(`类别：${state.type}`);
-    if (state.dept) labels.push(`院系：${state.dept}`);
-    if (state.credit) labels.push(`${state.credit} 学分`);
-    if (state.day) labels.push(state.day);
-    if (state.period) labels.push(`${state.period} 节`);
-    if (state.gradeRecord) labels.push(state.gradeRecord);
-    if (state.status !== "all") labels.push(selectedOptionLabel("status"));
-    if (state.availability !== "all") labels.push(selectedOptionLabel("availability"));
-    if (state.onlyFavorites) labels.push("只看收藏");
-    if (state.hideConflict) labels.push("隐藏冲突");
-    if (state.onlyPlanGaps) labels.push("培养方案缺口");
-    return labels;
+    return activeFilterChips().map((chip) => chip.label);
   }
 
   function selectedOptionLabel(name) {
@@ -1947,20 +2258,45 @@
 
   function renderPageMeta(node) {
     if (!node) return;
-    const chips = [];
-    for (const item of pageMeta.student || []) {
-      if (item.key && item.value) chips.push(`<span><b>${escapeHtml(item.key)}</b>${escapeHtml(item.value)}</span>`);
+    const studentMap = new Map((pageMeta.student || []).filter((s) => s.key && s.value).map((s) => [s.key, s.value]));
+    const studentId = studentMap.get("学号") || "";
+    const studentName = studentMap.get("姓名") || "";
+    const grade = studentMap.get("年级") || "";
+    const major = studentMap.get("专业") || studentMap.get("院系") || "";
+    const studentBrief = [studentName, studentId, grade ? `${grade}级` : "", major].filter(Boolean).join(" · ");
+    const studentTooltip = (pageMeta.student || []).map((s) => `${s.key}: ${s.value}`).join(" | ");
+
+    const parts = [];
+    if (studentBrief) {
+      parts.push(`<span class="beams-meta-student" title="${escapeHtml(studentTooltip)}">${escapeHtml(studentBrief)}</span>`);
     }
+
+    if (pageMeta.credit) {
+      const creditRaw = asText(pageMeta.credit);
+      const maxMatch = creditRaw.match(/(\d+(?:\.\d+)?)\s*(?:[·/]|\s)*已选\s*(\d+(?:\.\d+)?)/);
+      let meterHtml = `<b>学分</b> <span class="beams-mono">${escapeHtml(creditRaw)}</span>`;
+      if (maxMatch) {
+        const limit = Number(maxMatch[1]);
+        const current = Number(maxMatch[2]);
+        const pct = limit > 0 ? Math.min(100, Math.round((current / limit) * 100)) : 0;
+        const over = limit > 0 && current > limit;
+        meterHtml = `
+          <span class="beams-credit-text"><b>学分</b> <span class="beams-mono">${escapeHtml(formatPlainNumber(current))}/${escapeHtml(formatPlainNumber(limit))}</span></span>
+          <span class="beams-credit-bar" aria-hidden="true"><i style="width:${pct}%" class="${over ? "is-over" : ""}"></i></span>
+        `;
+      }
+      parts.push(`<span class="beams-meta-credit">${meterHtml}</span>`);
+    }
+
     if (pageMeta.profile) {
       const profileText = escapeHtml(pageMeta.profile);
-      chips.push(pageMeta.profileUrl ?
-        `<span><b>培养方案</b><a href="${escapeHtml(pageMeta.profileUrl)}" target="_blank" rel="noopener noreferrer">${profileText}</a></span>` :
-        `<span><b>培养方案</b>${profileText}</span>`);
+      parts.push(pageMeta.profileUrl ?
+        `<a class="beams-meta-link" href="${escapeHtml(pageMeta.profileUrl)}" target="_blank" rel="noopener noreferrer">${profileText} ↗</a>` :
+        `<span class="beams-meta-profile">${profileText}</span>`);
     }
-    if (pageMeta.credit) chips.push(`<span><b>学分</b>${escapeHtml(pageMeta.credit)}</span>`);
 
-    node.hidden = !chips.length;
-    node.innerHTML = chips.join("");
+    node.hidden = !parts.length;
+    node.innerHTML = parts.join("");
   }
 
   function renderSandboxSummary(node) {
@@ -1975,42 +2311,88 @@
     const appliedLessons = planLessons.filter(isAppliedLesson);
     const stagedLessons = planLessons.filter((item) => !isAppliedLesson(item));
     const conflicts = planConflicts(planLessons);
-    const credits = planLessons.reduce((sum, item) => sum + (item.credits || 0), 0);
     const stagedCredits = stagedLessons.reduce((sum, item) => sum + (item.credits || 0), 0);
     const appliedCredits = appliedLessons.reduce((sum, item) => sum + (item.credits || 0), 0);
     const previewNames = (items, emptyText) => items.length ?
       items.slice(0, 5).map((item) => `${item.no || item.code} ${item.name}`).join("；") + (items.length > 5 ? `；等 ${items.length} 门` : "") :
       emptyText;
-    const conflictHtml = conflicts.length ? `
-      <details class="beams-sandbox-conflicts">
-        <summary>${conflicts.length} 组时间冲突</summary>
-        <ul>${conflicts.slice(0, 8).map((pair) => `<li>${escapeHtml(pair.map((item) => `${item.no || item.code} ${item.name}`).join(" ↔ "))}</li>`).join("")}</ul>
-      </details>
-    ` : `<span class="beams-sandbox-ok">无时间冲突</span>`;
+
+    if (!planLessons.length) rosterOpen = false;
+    const showStagedToggle = stagedLessons.length > 0 || !state.showStagedOnTimetable;
+    const conflictText = conflicts.length ?
+      `<span class="beams-sandbox-conflict-count" title="${escapeHtml(conflicts.slice(0, 6).map((p) => p.map((i) => `${i.no || i.code} ${i.name}`).join(" ↔ ")).join("；"))}">${conflicts.length} 处冲突</span>` :
+      `<span class="beams-sandbox-ok">无冲突</span>`;
+
+    const drawerHtml = rosterOpen && planLessons.length ? `
+      <div class="beams-plan-roster-drawer" data-role="rosterDrawer" role="region" aria-label="工作区课程清单">
+        <div class="beams-roster-drawer-head">
+          <strong>工作区课程 (${planLessons.length})</strong>
+          <span>已选 ${appliedLessons.length} 门 · 暂存 ${stagedLessons.length} 门</span>
+          <button type="button" class="beams-roster-close" data-action="toggleRoster" aria-label="收起课程清单">×</button>
+        </div>
+        ${conflicts.length ? `
+          <div class="beams-sandbox-conflicts">
+            <strong>时间冲突 (${conflicts.length})</strong>
+            <ul>${conflicts.slice(0, 8).map((pair) => `<li>${escapeHtml(pair.map((item) => `${item.no || item.code} ${item.name}`).join(" ↔ "))}</li>`).join("")}</ul>
+          </div>
+        ` : ""}
+        <ul class="beams-plan-roster-list">${planLessons.map((item) => `
+          <li data-lesson-id="${escapeHtml(item.id)}">
+            <span class="beams-roster-dot ${isAppliedLesson(item) ? "is-applied" : "is-staged"}" title="${isAppliedLesson(item) ? "已选" : "暂存"}"></span>
+            <button type="button" class="beams-roster-jump" data-action="focusLesson" data-lesson-id="${escapeHtml(item.id)}" title="定位到右侧课程列表">
+              <span class="beams-mono">${escapeHtml(item.no || item.code || "")}</span>
+              <strong>${escapeHtml(item.name || "未命名课程")}</strong>
+            </button>
+            ${item.credits ? `<em>${escapeHtml(formatPlainNumber(item.credits))}学分</em>` : ""}
+            ${isAppliedLesson(item) ?
+              `<button type="button" class="beams-roster-action is-drop" data-action="origin" data-origin-kind="drop" title="通过 EAMS 退课">退课</button>` :
+              `<button type="button" class="beams-roster-action" data-action="planToggle" title="从工作区暂存移除">移除</button>`}
+          </li>
+        `).join("")}</ul>
+      </div>
+    ` : "";
+
+    const canDeletePlan = planStore.plans.length > 1;
+    const planOptionsHtml = planStore.plans.map((entry) => `
+      <option value="${escapeHtml(entry.id)}" ${entry.id === plan.id ? "selected" : ""}>${escapeHtml(entry.name)}</option>
+    `).join("");
+
     node.hidden = false;
     node.innerHTML = `
-      <div class="beams-sandbox-main">
-        <strong>当前工作区</strong>
-        <span>${planLessons.length} 门 · ${formatPlainNumber(credits)} 学分</span>
-        <span class="is-applied" title="${escapeHtml(previewNames(appliedLessons, "暂无"))}">已选 ${appliedLessons.length} 门 · ${formatPlainNumber(appliedCredits)} 学分</span>
-        <span class="is-staged" title="${escapeHtml(previewNames(stagedLessons, "暂无"))}">本地暂存 ${stagedLessons.length} 门 · ${formatPlainNumber(stagedCredits)} 学分</span>
-        ${conflictHtml}
+      ${drawerHtml}
+      <div class="beams-sandbox-bar">
+        <div class="beams-sandbox-left">
+          <div class="beams-plan-switcher" title="切换或管理本地备选选课方案（已选课程全局同步）">
+            <select class="beams-plan-select" data-action="switchPlan" aria-label="选择选课方案">${planOptionsHtml}</select>
+            <button type="button" class="beams-plan-icon-btn" data-action="newPlan" title="新建备选方案" aria-label="新建备选方案">+</button>
+            <button type="button" class="beams-plan-icon-btn" data-action="renamePlan" title="重命名当前方案" aria-label="重命名当前方案">改名</button>
+            ${canDeletePlan ? '<button type="button" class="beams-plan-icon-btn is-danger-subtle" data-action="deletePlan" title="删除当前备选方案" aria-label="删除当前备选方案">删</button>' : ""}
+          </div>
+          <div class="beams-sandbox-metrics">
+            <span class="beams-sandbox-stat" title="${escapeHtml(previewNames(appliedLessons, "暂无"))}">
+              已选 <b class="beams-mono">${appliedLessons.length}</b> <span class="beams-muted-num">(${formatPlainNumber(appliedCredits)}分)</span>
+            </span>
+            ${stagedLessons.length ? `
+              <span class="beams-sandbox-stat is-staged" title="${escapeHtml(previewNames(stagedLessons, "暂无"))}">
+                暂存 <b class="beams-mono">${stagedLessons.length}</b> <span class="beams-muted-num">(${formatPlainNumber(stagedCredits)}分)</span>
+              </span>
+            ` : `<span class="beams-sandbox-stat is-muted">暂存 <b class="beams-mono">0</b></span>`}
+            ${conflictText}
+          </div>
+        </div>
+        <div class="beams-sandbox-actions">
+          ${planLessons.length ? `
+            <button type="button" class="beams-roster-toggle ${rosterOpen ? "is-open" : ""}" data-action="toggleRoster" aria-expanded="${rosterOpen ? "true" : "false"}">
+              清单 (${planLessons.length})
+            </button>
+          ` : ""}
+          ${showStagedToggle ? `
+            <button type="button" class="beams-staged-vis-btn ${state.showStagedOnTimetable ? "is-staged-visibility-active" : ""}" data-action="toggleStagedTimetable">${state.showStagedOnTimetable ? "隐藏暂存" : "叠加暂存"}</button>
+          ` : ""}
+          <button type="button" data-action="clearPlan" ${stagedLessons.length ? "" : "disabled"} title="${stagedLessons.length ? "清空当前方案暂存课程" : "当前方案暂无暂存课程"}">清空</button>
+          <button type="button" class="beams-apply-plan" data-action="applyPlan" ${stagedLessons.length ? "" : "disabled"} title="${stagedLessons.length ? "按当前方案暂存课程提交到 EAMS" : "先将候选课程加入暂存后再提交"}">按方案选课</button>
+        </div>
       </div>
-      ${planLessons.length ? `
-        <details class="beams-plan-roster">
-          <summary>工作区课程</summary>
-          <ul>${planLessons.map((item) => `
-            <li data-lesson-id="${escapeHtml(item.id)}">
-              <span class="${isAppliedLesson(item) ? "is-applied" : "is-staged"}">${escapeHtml(isAppliedLesson(item) ? "已选" : "暂存")}</span>
-              <strong>${escapeHtml(`${item.no || item.code} ${item.name}`)}</strong>
-              ${item.credits ? `<em>${escapeHtml(formatPlainNumber(item.credits))} 学分</em>` : ""}
-              ${isAppliedLesson(item) ?
-                `<button type="button" data-action="origin" data-origin-kind="drop" title="通过 EAMS 退课">退课</button>` :
-                `<button type="button" data-action="planToggle" title="从工作区暂存移除">移除</button>`}
-            </li>
-          `).join("")}</ul>
-        </details>
-      ` : ""}
     `;
   }
 
@@ -2021,6 +2403,7 @@
   function renderPlanTimetable(node) {
     if (!node) return;
     clearHoveredTimetableBlock();
+    timetablePopoverContentMap = new Map();
     const plan = activePlan();
     if (!plan) {
       node.hidden = true;
@@ -2044,8 +2427,10 @@
       node.hidden = false;
       node.innerHTML = `
         <div class="beams-timetable-head">
-          <strong>当前工作区课表</strong>
-          <span>当前工作区还没有课程。</span>
+          <div class="beams-timetable-head-row">
+            <strong>本周课表</strong>
+            <span class="beams-timetable-sub">工作区暂无课程，右侧卡片可加入暂存或悬停预览时间。</span>
+          </div>
         </div>
       `;
       return;
@@ -2055,6 +2440,11 @@
     const stagedBlocks = showStaged ?
       timetableBlocks(stagedScheduled, { kind: "staged", isOverlay: true }) :
       [];
+    const allDisplayedBlocks = [...appliedBlocks, ...stagedBlocks, ...previewBlocks];
+    const hasWeekendBlocks = allDisplayedBlocks.some((b) => b.day === 6 || b.day === 7);
+    const showWeekends = hasWeekendBlocks || Boolean(state.showEmptyWeekends);
+    const visibleDayIndices = showWeekends ? [1, 2, 3, 4, 5, 6, 7] : [1, 2, 3, 4, 5];
+
     const groupedLayout = layoutTimetableGroups([...appliedBlocks, ...stagedBlocks], {
       maxVisibleLanes: TIMETABLE_MAX_VISIBLE_LANES
     });
@@ -2064,51 +2454,151 @@
     const lineMarks = calendarLineMarks(metrics);
     const unscheduledHtml = unscheduledTimetableHtml(visibleUnscheduled);
     const slotFilter = selectedTimetableSlot();
-    const summaryParts = [`${appliedScheduled.length} 门已选有时间`];
-    if (stagedScheduled.length) summaryParts.push(showStaged ? `${stagedScheduled.length} 门暂存已叠加` : `${stagedScheduled.length} 门暂存已隐藏`);
+    const summaryParts = [`${appliedScheduled.length} 门已选`];
+    if (stagedScheduled.length) summaryParts.push(showStaged ? `${stagedScheduled.length} 门暂存已叠加` : `${stagedScheduled.length} 门暂存未叠加`);
     if (visibleUnscheduled.length) summaryParts.push(`${visibleUnscheduled.length} 门未排时间`);
-    const previewLabel = `
-      <span class="beams-preview-row">
-        <span class="beams-preview-label ${previewBlocks.length ? "" : "is-empty"}">${previewBlocks.length ? `预览：${escapeHtml(previewLesson.name || previewLesson.no || previewLesson.code || "课程")}` : "预览占位"}</span>
-      </span>
-    `;
-    const stagedHint = !showStaged && (stagedScheduled.length || stagedUnscheduled.length) ? `
-      <span class="beams-staged-hint">还有 ${escapeHtml(String(stagedScheduled.length + stagedUnscheduled.length))} 门暂存未显示</span>
-    ` : "";
+
+    let statusCaptionHtml = `<span class="beams-preview-label is-idle">悬停右侧课程预览 · 点击课表课程操作 · 点击空白格筛选时段</span>`;
+    if (previewBlocks.length) {
+      statusCaptionHtml = `<span class="beams-preview-label is-previewing">预览：${escapeHtml(previewLesson.name || previewLesson.no || previewLesson.code || "课程")}</span>`;
+    } else if (slotFilter) {
+      statusCaptionHtml = `<span class="beams-preview-label is-slot-filter">按 ${escapeHtml(slotFilter.day)} 第${escapeHtml(slotFilter.period)}节筛选中（再点空格取消）</span>`;
+    }
+
     node.hidden = false;
     node.innerHTML = `
       <div class="beams-timetable-head">
-        <strong>当前工作区课表</strong>
-        <span>${escapeHtml(summaryParts.join(" · "))}</span>
-        <span class="beams-calendar-legend"><b class="is-applied"></b>已选</span>
-        <span class="beams-calendar-legend"><b class="is-staged-overlay"></b>暂存叠加</span>
-        <span class="beams-calendar-legend"><b class="is-preview"></b>悬停预览</span>
-        ${stagedHint}
-        ${previewLabel}
+        <div class="beams-timetable-head-row">
+          <strong>${escapeHtml(plan.name || "本周课表")}</strong>
+          <span class="beams-timetable-sub">${escapeHtml(summaryParts.join(" · "))}</span>
+          <div class="beams-timetable-legend">
+            <span class="beams-calendar-legend"><b class="is-applied"></b>已选</span>
+            ${stagedScheduled.length || showStaged ? `<span class="beams-calendar-legend"><b class="is-staged-overlay"></b>暂存</span>` : ""}
+            <span class="beams-calendar-legend"><b class="is-preview"></b>预览</span>
+            <button type="button" class="beams-weekend-toggle ${showWeekends ? "is-active" : ""}" data-action="toggleWeekends" ${hasWeekendBlocks ? "disabled" : ""} title="${hasWeekendBlocks ? "周六或周日当前有课程安排" : (showWeekends ? "收起无课的周六周日" : "显示周六周日")}">${hasWeekendBlocks ? "含周末" : (showWeekends ? "收起周末" : "周末")}</button>
+          </div>
+        </div>
+        <div class="beams-preview-row">
+          ${statusCaptionHtml}
+        </div>
       </div>
       ${unscheduledHtml}
-      <div class="beams-calendar-scroll">
-        <div class="beams-calendar-head-row">
-          <div class="beams-calendar-axis-head">节次</div>
-          ${DAYS.slice(1).map((day) => `<div class="beams-day-head">${escapeHtml(day)}</div>`).join("")}
-        </div>
-        <div class="beams-calendar-body" style="--beams-calendar-height:${metrics.height}px">
-          <div class="beams-calendar-axis">
-            ${periodMarks.map((mark) => `
-              <span style="top:${mark.labelTop}px">${escapeHtml(mark.label)}</span>
-            `).join("")}
+      <div class="beams-calendar-wrap">
+        <div class="beams-calendar-scroll">
+          <div class="beams-calendar-head-row" style="--beams-day-cols:${visibleDayIndices.length}">
+            <div class="beams-calendar-axis-head">节次</div>
+            ${visibleDayIndices.map((dayIndex) => `<div class="beams-day-head">${escapeHtml(DAYS[dayIndex])}</div>`).join("")}
           </div>
-      ${DAYS.slice(1).map((day, dayIndex) => `
-            <div class="beams-calendar-day-column" data-day="${escapeHtml(day)}">
-              ${lineMarks.map((mark) => `<i class="beams-calendar-hour-line" style="top:${mark.top}px"></i>`).join("")}
-              ${groupedLayout.groups.filter((group) => group.day === dayIndex + 1).map((group) => timetableGroupHtml(group, metrics)).join("")}
-              ${previewBlocks.filter((block) => block.day === dayIndex + 1).map((block) => timetableBlockHtml(block, metrics)).join("")}
-              ${timetableCellLayerHtml(day, metrics, slotFilter)}
+          <div class="beams-calendar-body" style="--beams-calendar-height:${metrics.height}px;--beams-day-cols:${visibleDayIndices.length}">
+            <div class="beams-calendar-axis">
+              ${periodMarks.map((mark) => `
+                <span style="top:${mark.labelTop}px"><b>${escapeHtml(String(mark.period))}</b><i>${escapeHtml(mark.clock)}</i></span>
+              `).join("")}
             </div>
-          `).join("")}
+        ${visibleDayIndices.map((dayIndex) => {
+          const day = DAYS[dayIndex];
+          return `
+              <div class="beams-calendar-day-column" data-day="${escapeHtml(day)}">
+                ${lineMarks.map((mark) => `<i class="beams-calendar-hour-line" style="top:${mark.top}px"></i>`).join("")}
+                ${groupedLayout.groups.filter((group) => group.day === dayIndex).map((group) => timetableGroupHtml(group, metrics)).join("")}
+                ${previewBlocks.filter((block) => block.day === dayIndex).map((block) => timetableBlockHtml(block, metrics)).join("")}
+                ${timetableCellLayerHtml(day, metrics, slotFilter)}
+              </div>
+          `;
+        }).join("")}
+          </div>
         </div>
+        <div class="beams-timetable-popover" data-role="timetablePopover" hidden></div>
       </div>
     `;
+
+    ensureTimetableResizeObserver();
+    if (pinnedTimetableBlockKey && !timetablePopoverContentMap.has(pinnedTimetableBlockKey)) {
+      pinnedTimetableBlockKey = "";
+    }
+    if (pinnedTimetableBlockKey) {
+      const pinnedEl = node.querySelector(`.beams-time-course[data-popover-key="${cssEscape(pinnedTimetableBlockKey)}"]`);
+      const popHtml = timetablePopoverContentMap.get(pinnedTimetableBlockKey);
+      if (pinnedEl && popHtml) {
+        pinnedEl.classList.add("is-pinned-block");
+        showFloatingTimetablePopover(pinnedEl, popHtml, true);
+      }
+    } else if (pinnedTimetableOverflowGroups.size) {
+      const openGroupId = [...pinnedTimetableOverflowGroups][pinnedTimetableOverflowGroups.size - 1];
+      const anchor = node.querySelector(`.beams-time-overflow-toggle[data-group-id="${cssEscape(openGroupId)}"]`);
+      if (anchor) showTimetableOverflowPopover(openGroupId, anchor, true);
+    }
+  }
+
+  function showTimetableOverflowPopover(groupId, anchorEl, interactive = true) {
+    if (!groupId || !anchorEl) return;
+    const html = timetablePopoverContentMap.get(`overflow:${groupId}`);
+    if (!html) return;
+    showFloatingTimetablePopover(anchorEl, html, interactive);
+  }
+
+  function showFloatingTimetablePopover(anchorEl, html, interactive = false) {
+    const wrap = panel?.querySelector(".beams-calendar-wrap");
+    const pop = wrap?.querySelector('[data-role="timetablePopover"]');
+    if (!wrap || !pop || !anchorEl) return;
+    pop.innerHTML = html;
+    pop.classList.toggle("is-interactive", Boolean(interactive));
+    pop.hidden = false;
+
+    const wrapRect = wrap.getBoundingClientRect();
+    const anchorRect = anchorEl.getBoundingClientRect();
+    const popWidth = Math.min(236, Math.max(180, wrapRect.width - 16));
+    pop.style.width = `${popWidth}px`;
+    const popHeight = pop.offsetHeight || 160;
+
+    let left = anchorRect.right - wrapRect.left + 8;
+    if (left + popWidth > wrapRect.width - 8) {
+      left = anchorRect.left - wrapRect.left - popWidth - 8;
+    }
+    left = Math.max(8, Math.min(wrapRect.width - popWidth - 8, left));
+
+    let top = anchorRect.top - wrapRect.top;
+    if (top + popHeight > wrapRect.height - 8) {
+      top = anchorRect.bottom - wrapRect.top - popHeight;
+    }
+    top = Math.max(8, Math.min(wrapRect.height - popHeight - 8, top));
+
+    pop.style.left = `${Math.round(left)}px`;
+    pop.style.top = `${Math.round(top)}px`;
+  }
+
+  function hideFloatingTimetablePopover() {
+    const pop = panel?.querySelector('[data-role="timetablePopover"]');
+    if (!pop) return;
+    pop.hidden = true;
+    pop.classList.remove("is-interactive");
+  }
+
+  function ensureTimetableResizeObserver() {
+    const scrollEl = panel?.querySelector(".beams-calendar-scroll");
+    if (!scrollEl || typeof ResizeObserver !== "function") return;
+    if (timetableResizeObserver) timetableResizeObserver.disconnect();
+    timetableResizeObserver = new ResizeObserver(() => {
+      const next = computeTimetableRowHeight(scrollEl);
+      if (Math.abs(next - measuredTimetableRowHeight) >= 1) {
+        measuredTimetableRowHeight = next;
+        window.requestAnimationFrame(() => {
+          renderPlanTimetable(panel?.querySelector('[data-role="timetable"]'));
+        });
+      }
+    });
+    timetableResizeObserver.observe(scrollEl);
+  }
+
+  function computeTimetableRowHeight(scrollEl = null) {
+    const stacked = window.innerWidth <= 1120;
+    const minRow = 30;
+    const maxRow = stacked ? 34 : 50;
+    let avail = scrollEl?.clientHeight ? scrollEl.clientHeight - 28 : 0;
+    if (!avail) {
+      avail = stacked ? 420 : Math.max(390, (window.innerHeight || 792) - 180);
+    }
+    return Math.max(minRow, Math.min(maxRow, Math.floor(avail / PERIOD_COUNT)));
   }
 
   function timetableCellLayerHtml(day, metrics, slotFilter) {
@@ -2264,6 +2754,10 @@
         const visibleLaneCount = Math.min(Math.max(1, maxVisibleLanes), laneCount);
         const startUnit = Math.min(...assignedBlocks.map((block) => block.startUnit));
         const endUnit = Math.max(...assignedBlocks.map((block) => block.endUnit));
+        const hasRealConflict = assignedBlocks.some((a, i) =>
+          assignedBlocks.slice(i + 1).some((b) => timetableBlocksOverlap(a, b))
+        );
+        const isWeekSplit = laneCount > 1 && !hasRealConflict;
         const compactGroup = laneCount > 1 || assignedBlocks.some((block) => block.isOverlay);
         const groupId = createTimetableGroupId(day, groupIndex, assignedBlocks);
         const visibleBlocks = [];
@@ -2277,6 +2771,8 @@
             groupEndUnit: endUnit,
             groupLaneCount: laneCount,
             layoutLaneCount: visibleLaneCount,
+            hasRealConflict,
+            isWeekSplit,
             isCompact: Boolean(block.isCompact || compactGroup),
             isGroupMember: laneCount > 1 || Boolean(block.isOverlay)
           };
@@ -2291,6 +2787,8 @@
           endUnit,
           laneCount,
           visibleLaneCount,
+          hasRealConflict,
+          isWeekSplit,
           visibleBlocks: visibleBlocks.sort((a, b) => (a.layoutLaneIndex || 0) - (b.layoutLaneIndex || 0) || compareTimetableLayoutBlocks(a, b)),
           hiddenBlocks: hiddenBlocks.sort(compareTimetableLayoutBlocks),
           isCompact: compactGroup
@@ -2314,7 +2812,7 @@
       while (changed) {
         changed = false;
         for (let index = remaining.length - 1; index >= 0; index -= 1) {
-          if (group.some((other) => timetableBlocksOverlap(other, remaining[index]))) {
+          if (group.some((other) => timetableVisualBlocksOverlap(other, remaining[index]))) {
             group.push(remaining[index]);
             remaining.splice(index, 1);
             changed = true;
@@ -2342,7 +2840,7 @@
     const lanes = [];
     const staged = [];
     for (const block of chronological) {
-      let laneIndex = lanes.findIndex((laneBlocks) => !laneBlocks.some((other) => timetableBlocksOverlap(block, other)));
+      let laneIndex = lanes.findIndex((laneBlocks) => !laneBlocks.some((other) => timetableVisualBlocksOverlap(block, other)));
       if (laneIndex < 0) {
         laneIndex = lanes.length;
         lanes.push([]);
@@ -2389,11 +2887,20 @@
     );
   }
 
-  function togglePinnedTimetableOverflow(groupId) {
+  function togglePinnedTimetableOverflow(groupId, anchorEl = null) {
     if (!groupId) return;
-    if (pinnedTimetableOverflowGroups.has(groupId)) pinnedTimetableOverflowGroups.delete(groupId);
-    else pinnedTimetableOverflowGroups.add(groupId);
+    if (pinnedTimetableOverflowGroups.has(groupId)) {
+      pinnedTimetableOverflowGroups.delete(groupId);
+      hideFloatingTimetablePopover();
+    } else {
+      pinnedTimetableOverflowGroups.clear();
+      pinnedTimetableOverflowGroups.add(groupId);
+    }
     renderPlanTimetable(panel?.querySelector('[data-role="timetable"]'));
+    if (pinnedTimetableOverflowGroups.has(groupId) && !anchorEl) {
+      const btn = panel?.querySelector(`.beams-time-overflow-toggle[data-group-id="${cssEscape(groupId)}"]`);
+      if (btn) showTimetableOverflowPopover(groupId, btn, true);
+    }
   }
 
   function timetableGroupHtml(group, metrics) {
@@ -2401,6 +2908,15 @@
     const height = Math.max(24, Math.round((group.endUnit - group.startUnit + 1) * metrics.rowHeight) - 4);
     const isOpen = pinnedTimetableOverflowGroups.has(group.id);
     const hiddenCount = group.hiddenBlocks.length;
+    if (hiddenCount) {
+      const overflowHtml = `
+        <div class="beams-time-overflow-title">同时段其它课程 (${hiddenCount})</div>
+        <div class="beams-time-overflow-list">
+          ${group.hiddenBlocks.map(timetableOverflowEntryHtml).join("")}
+        </div>
+      `;
+      timetablePopoverContentMap.set(`overflow:${group.id}`, overflowHtml);
+    }
     return `
       <div
         class="beams-time-group ${isOpen ? "is-open" : ""}"
@@ -2415,14 +2931,9 @@
               class="beams-time-overflow-toggle"
               data-action="toggleOverflowGroup"
               data-group-id="${escapeHtml(group.id)}"
-              title="${escapeHtml(`该时段还有 ${hiddenCount} 门重叠课程`)}"
+              aria-expanded="${isOpen ? "true" : "false"}"
+              title="${escapeHtml(`该时段还有 ${hiddenCount} 门课程`)}"
             >+${escapeHtml(String(hiddenCount))}</button>
-            <div class="beams-time-overflow-pop">
-              <div class="beams-time-overflow-title">同时间段的其他课程</div>
-              <div class="beams-time-overflow-list">
-                ${group.hiddenBlocks.map(timetableOverflowEntryHtml).join("")}
-              </div>
-            </div>
           </div>
         ` : ""}
       </div>
@@ -2436,7 +2947,7 @@
     const detailParts = [
       timetableBlockRangeLabel(block),
       timetableBlockTimeText(block),
-      timetableBlockWeekText(block),
+      timetableBlockWeekText(block) ? `${timetableBlockWeekText(block)}周` : "",
       blockRoomsText(block)
     ].filter(Boolean);
     return `
@@ -2460,7 +2971,7 @@
   function mergeContinuousTimetableBlocks(blocks) {
     const byLessonDay = new Map();
     for (const block of blocks) {
-      const key = `${block.item.id}:${block.day}:${asText(block.slot?.weekState)}:${asText(block.slot?.weekStateDigest)}`;
+      const key = `${block.item.id}:${block.day}:${block.isPreview ? 1 : 0}:${block.isOverlay ? 1 : 0}`;
       const bucket = byLessonDay.get(key) || [];
       bucket.push(block);
       byLessonDay.set(key, bucket);
@@ -2468,24 +2979,31 @@
 
     const merged = [];
     for (const bucket of byLessonDay.values()) {
-      bucket.sort((a, b) => a.startUnit - b.startUnit || a.endUnit - b.endUnit);
+      bucket.sort((a, b) => a.startUnit - b.startUnit || a.endUnit - b.endUnit || (a.startMinute || 0) - (b.startMinute || 0));
+      const dayMerged = [];
       for (const block of bucket) {
-        const last = merged[merged.length - 1];
-        if (last &&
-            last.item.id === block.item.id &&
-            last.day === block.day &&
-            asText(last.slot?.weekState) === asText(block.slot?.weekState) &&
-            asText(last.slot?.weekStateDigest) === asText(block.slot?.weekStateDigest) &&
-            block.startUnit <= (last.endUnit || 0) + 1) {
-          last.startMinute = Math.min(last.startMinute, block.startMinute);
-          last.endMinute = Math.max(last.endMinute, block.endMinute);
-          last.startUnit = Math.min(last.startUnit || block.startUnit, block.startUnit);
-          last.endUnit = Math.max(last.endUnit || 0, block.endUnit || 0);
-          last.slots.push(block.slot);
+        const match = dayMerged.find((existing) => {
+          const sameWeeks = asText(existing.slot?.weekState) === asText(block.slot?.weekState) &&
+            asText(existing.slot?.weekStateDigest) === asText(block.slot?.weekStateDigest);
+          const sameRoom = asText(existing.slot?.rooms || existing.slot?.room) === asText(block.slot?.rooms || block.slot?.room);
+          const touches = block.startUnit <= (existing.endUnit || 0) + 1 && existing.startUnit <= (block.endUnit || 0) + 1;
+          const overlaps = block.startUnit <= (existing.endUnit || 0) && existing.startUnit <= (block.endUnit || 0);
+          return (sameWeeks && sameRoom && touches) || overlaps;
+        });
+        if (match) {
+          match.startMinute = Math.min(match.startMinute, block.startMinute);
+          match.endMinute = Math.max(match.endMinute, block.endMinute);
+          if (block.startUnit !== match.startUnit || block.endUnit !== match.endUnit) {
+            match.hasVaryingUnits = true;
+          }
+          match.startUnit = Math.min(match.startUnit || block.startUnit, block.startUnit);
+          match.endUnit = Math.max(match.endUnit || 0, block.endUnit || 0);
+          match.slots.push(block.slot);
         } else {
-          merged.push({ ...block, slots: [block.slot] });
+          dayMerged.push({ ...block, slots: block.slot ? [block.slot] : [] });
         }
       }
+      merged.push(...dayMerged);
     }
     return merged;
   }
@@ -2495,6 +3013,12 @@
       a.startUnit <= b.endUnit &&
       b.startUnit <= a.endUnit &&
       weeksOverlap(a.slot?.weekState, b.slot?.weekState);
+  }
+
+  function timetableVisualBlocksOverlap(a, b) {
+    return a.day === b.day &&
+      a.startUnit <= b.endUnit &&
+      b.startUnit <= a.endUnit;
   }
 
   function slotUnitRange(slot) {
@@ -2574,20 +3098,25 @@
   }
 
   function calendarMetrics() {
+    const scrollEl = panel?.querySelector(".beams-calendar-scroll");
+    const rowHeight = computeTimetableRowHeight(scrollEl);
+    measuredTimetableRowHeight = rowHeight;
     return {
       periodCount: PERIOD_COUNT,
-      rowHeight: TIMETABLE_ROW_HEIGHT,
-      height: PERIOD_COUNT * TIMETABLE_ROW_HEIGHT
+      rowHeight,
+      height: PERIOD_COUNT * rowHeight
     };
   }
 
   function calendarPeriodMarks(metrics) {
     const result = [];
     for (let period = 1; period <= metrics.periodCount; period += 1) {
+      const startMin = PERIOD_MINUTES[period]?.[0];
       result.push({
         period,
         labelTop: Math.round((period - 0.5) * metrics.rowHeight),
-        label: `第${period}节`
+        label: `第${period}节`,
+        clock: Number.isFinite(startMin) ? formatMinutesClock(startMin) : ""
       });
     }
     return result;
@@ -2604,10 +3133,9 @@
   }
 
   function timetableBlockHtml(block, metrics) {
-    const { item, slot } = block;
+    const { item } = block;
     const preview = Boolean(block.isPreview);
     const overlay = Boolean(block.isOverlay);
-    const compact = Boolean(block.isCompact || preview);
     const inGroup = Number.isFinite(block.groupStartUnit);
     const laneCount = preview ? 1 : Math.max(1, block.layoutLaneCount || block.groupLaneCount || 1);
     const laneWidth = preview ? 100 : 100 / laneCount;
@@ -2615,18 +3143,60 @@
       Math.max(0, Math.round((block.startUnit - block.groupStartUnit) * metrics.rowHeight)) :
       Math.max(0, calendarUnitTopPx(block.startUnit, metrics)) + 2;
     const height = Math.max(24, Math.round((block.endUnit - block.startUnit + 1) * metrics.rowHeight) - 4);
-    const left = preview ? "6px" : `calc(${(block.layoutLaneIndex || 0) * laneWidth}% + 3px)`;
-    const width = preview ? "calc(100% - 12px)" : `calc(${laneWidth}% - 6px)`;
+    const compact = Boolean(block.isCompact || preview || laneCount > 1 || height < 52);
+    const left = preview ? "6px" : `calc(${(block.layoutLaneIndex || 0) * laneWidth}% + 2px)`;
+    const width = preview ? "calc(100% - 12px)" : `calc(${laneWidth}% - 4px)`;
     const status = timetableBlockStatus(block);
+    const showStatusPill = preview || status === "暂存";
     const timeText = timetableBlockTimeText(block);
-    const roomText = block.previewRoomText || blockRoomsText(block) || "地点未标明";
+    const roomText = block.previewRoomText || blockRoomsText(block, { compact }) || "地点未标明";
     const weeksText = preview ? "" : timetableBlockWeekText(block);
     const title = timetableBlockTitle(block);
-    const compactDetailPopover = compact && !preview ? timetableCompactDetailPopoverHtml(block) : "";
+    const popKey = preview ? "" : `block:${item.id || ""}:${block.day || 0}:${block.startUnit || 0}-${block.endUnit || 0}:${overlay ? 1 : 0}`;
+    if (popKey) {
+      timetablePopoverContentMap.set(popKey, timetableCompactDetailPopoverHtml(block));
+    }
+
+    let metaHtml = "";
+    const wrapCompact = compact && laneCount > 1 && height >= 64;
+    if (compact) {
+      const compactSub = laneCount > 1 ?
+        (weeksText ? `${weeksText}周` : (item.no || item.code || "")) :
+        [weeksText ? `${weeksText}周` : "", item.no || item.code || ""].filter(Boolean).join(" · ");
+      metaHtml = compactSub ? `<span class="beams-calendar-compact-sub">${escapeHtml(compactSub)}</span>` : "";
+    } else if (height >= 74) {
+      const weekLabel = weeksText ? `${weeksText}周${block.hasVaryingUnits ? "·分段" : ""}` : "";
+      metaHtml = `
+        <span class="beams-calendar-course-code beams-mono">${escapeHtml(item.no || item.code || "")}</span>
+        <span class="beams-calendar-room">${escapeHtml(roomText)}</span>
+        <span class="beams-calendar-time beams-mono">${escapeHtml(timeText)}</span>
+        ${weekLabel ? `<span class="beams-calendar-weeks">${escapeHtml(weekLabel)}</span>` : ""}
+      `;
+    } else {
+      const codeWeeks = [item.no || item.code || "", weeksText ? `${weeksText}周` : ""].filter(Boolean).join(" · ");
+      metaHtml = `
+        <span class="beams-calendar-course-code beams-mono">${escapeHtml(codeWeeks)}</span>
+        <span class="beams-calendar-room">${escapeHtml(roomText)}</span>
+        <span class="beams-calendar-time beams-mono">${escapeHtml(timeText)}</span>
+      `;
+    }
+
+    const classes = [
+      "beams-time-course",
+      preview ? "is-preview" : overlay ? "is-staged-overlay" : isAppliedLesson(item) ? "is-applied" : "is-staged",
+      compact ? "is-compact" : "",
+      wrapCompact ? "is-compact-wrap" : "",
+      block.isGroupMember ? "is-group-member" : "",
+      block.isWeekSplit ? "is-week-split" : "",
+      block.hasRealConflict ? "is-real-conflict" : ""
+    ].filter(Boolean).join(" ");
+
     return `
       <div
-        class="beams-time-course ${preview ? "is-preview" : overlay ? "is-staged-overlay" : isAppliedLesson(item) ? "is-applied" : "is-staged"} ${compact ? "is-compact" : ""} ${block.isGroupMember ? "is-group-member" : ""}"
+        class="${classes}"
         style="top:${top}px;height:${height}px;left:${left};width:${width}"
+        ${preview ? "" : 'tabindex="0" role="button"'}
+        ${popKey ? `data-popover-key="${escapeHtml(popKey)}"` : ""}
         data-lesson-id="${escapeHtml(item.id || "")}"
         data-day="${escapeHtml(String(block.day || 0))}"
         data-start-unit="${escapeHtml(String(block.startUnit || 0))}"
@@ -2635,44 +3205,46 @@
       >
         <div class="beams-time-course-body">
           <div class="beams-calendar-course-top">
-            <strong>${escapeHtml(shortTimetableName(item.name, compact ? 10 : 18))}</strong>
-            <em>${escapeHtml(status)}</em>
+            <strong>${escapeHtml(shortTimetableName(item.name, wrapCompact ? 18 : compact ? (laneCount > 1 ? 8 : 14) : 20))}</strong>
+            ${showStatusPill ? `<em>${escapeHtml(status)}</em>` : ""}
           </div>
-          ${compact ? "" : `
-            <span class="beams-calendar-course-code">${escapeHtml(item.no || item.code || "")}</span>
-            <span class="beams-calendar-room">${escapeHtml(roomText)}</span>
-            <span class="beams-calendar-time">${escapeHtml(timeText)}</span>
-            ${weeksText ? `<span class="beams-calendar-weeks">${escapeHtml(`${weeksText}周`)}</span>` : ""}
-          `}
+          ${metaHtml}
         </div>
-        ${compactDetailPopover}
       </div>
     `;
   }
 
   function timetableCompactDetailPopoverHtml(block) {
     const item = block.item || {};
-    const timeSummary = [timetableBlockRangeLabel(block), timetableBlockTimeText(block)].filter(Boolean).join(" · ");
-    const weeksText = timetableBlockWeekText(block);
-    const roomText = block.previewRoomText || blockRoomsText(block) || "地点未标明";
+    const status = timetableBlockStatus(block);
+    const applied = isAppliedLesson(item);
     const codeText = [item.no || item.code || "", creditText(item)].filter(Boolean).join(" · ");
     const teacherText = item.teachers?.join("、") || "";
-    const classes = [
-      "beams-time-course-pop",
-      block.day >= 5 ? "is-left" : "",
-      block.endUnit >= Math.max(10, PERIOD_COUNT - 3) ? "is-above" : ""
-    ].filter(Boolean).join(" ");
+    const segmentLines = uniqueValues((block.slots || [block.slot]).filter(Boolean).map(scheduleSlotLine).filter(Boolean));
+    const singleSummary = !segmentLines.length ? [
+      [timetableBlockRangeLabel(block), timetableBlockTimeText(block)].filter(Boolean).join(" · "),
+      timetableBlockWeekText(block) ? `${timetableBlockWeekText(block)}周` : "",
+      block.previewRoomText || blockRoomsText(block) || "地点未标明"
+    ].filter(Boolean) : [];
+    const dayName = DAYS[block.day] || "";
+
     return `
-      <div class="${classes}">
+      <div class="beams-time-course-pop-inner">
         <div class="beams-time-course-pop-top">
           <strong>${escapeHtml(item.name || item.no || item.code || "未命名课程")}</strong>
-          <em>${escapeHtml(timetableBlockStatus(block))}</em>
+          <em class="${applied ? "is-applied" : "is-staged"}">${escapeHtml(status)}</em>
         </div>
-        ${codeText ? `<span class="beams-time-course-pop-summary">${escapeHtml(codeText)}</span>` : ""}
-        ${teacherText ? `<span>${escapeHtml(teacherText)}</span>` : ""}
-        ${timeSummary ? `<span>${escapeHtml(timeSummary)}</span>` : ""}
-        ${weeksText ? `<span>${escapeHtml(`${weeksText}周`)}</span>` : ""}
-        <span>${escapeHtml(roomText)}</span>
+        ${codeText ? `<span class="beams-time-course-pop-summary beams-mono">${escapeHtml(codeText)}</span>` : ""}
+        ${teacherText ? `<span>教师：${escapeHtml(teacherText)}</span>` : ""}
+        ${segmentLines.map((line) => `<span class="beams-pop-segment">${escapeHtml(line)}</span>`).join("")}
+        ${singleSummary.map((line) => `<span>${escapeHtml(line)}</span>`).join("")}
+        <div class="beams-pop-actions">
+          ${item.id ? `<button type="button" data-action="focusLesson" data-lesson-id="${escapeHtml(item.id)}">定位课程</button>` : ""}
+          ${dayName ? `<button type="button" data-action="pickSlot" data-day="${escapeHtml(dayName)}" data-period="${escapeHtml(String(block.startUnit || 1))}">查${escapeHtml(dayName)}第${escapeHtml(String(block.startUnit || 1))}节</button>` : ""}
+          ${item.id ? (applied ?
+            `<button type="button" class="is-danger-subtle" data-action="origin" data-origin-kind="drop" data-lesson-id="${escapeHtml(item.id)}">退课</button>` :
+            `<button type="button" data-action="planToggle" data-lesson-id="${escapeHtml(item.id)}">移出暂存</button>`) : ""}
+        </div>
       </div>
     `;
   }
@@ -2691,8 +3263,37 @@
     return formatUnitRanges([[block.startUnit, block.endUnit]]) + "节";
   }
 
+  function compactWeekDigests(digests) {
+    const cleaned = uniqueValues(digests.map((d) => asText(d).replace(/周$/g, "").trim()).filter(Boolean));
+    if (!cleaned.length) return "";
+    if (cleaned.length === 1) return cleaned[0];
+    const intervals = [];
+    for (const part of cleaned) {
+      for (const token of part.split(/[,，、\s]+/).filter(Boolean)) {
+        const range = token.match(/^(\d+)(?:-(\d+))?$/);
+        if (!range) return cleaned.join(" / ");
+        const a = Number(range[1]);
+        const b = range[2] ? Number(range[2]) : a;
+        intervals.push([Math.min(a, b), Math.max(a, b)]);
+      }
+    }
+    if (!intervals.length) return cleaned.join(" / ");
+    intervals.sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+    const merged = [intervals[0].slice()];
+    for (let i = 1; i < intervals.length; i += 1) {
+      const prev = merged[merged.length - 1];
+      const cur = intervals[i];
+      if (cur[0] <= prev[1] + 1) prev[1] = Math.max(prev[1], cur[1]);
+      else merged.push(cur.slice());
+    }
+    return merged.map(([s, e]) => (s === e ? `${s}` : `${s}-${e}`)).join(",");
+  }
+
   function timetableBlockWeekText(block) {
-    return asText(block.slot?.weekStateDigest) || uniqueValues((block.slots || []).map((slot) => asText(slot.weekStateDigest)).filter(Boolean)).join(" / ");
+    const slotDigests = (block.slots || (block.slot ? [block.slot] : []))
+      .map((slot) => asText(slot?.weekStateDigest))
+      .filter(Boolean);
+    return compactWeekDigests(slotDigests);
   }
 
   function timetableBlockTitle(block) {
@@ -2706,10 +3307,13 @@
     return [item?.no || item?.code, item?.name].filter(Boolean).join(" ");
   }
 
-  function blockRoomsText(block) {
-    return uniqueValues((block.slots || [block.slot])
+  function blockRoomsText(block, { compact = false } = {}) {
+    const rooms = uniqueValues((block.slots || [block.slot])
       .map((slot) => asText(slot?.rooms) || asText(slot?.room))
-      .filter(Boolean)).join(" / ");
+      .filter(Boolean));
+    if (!rooms.length) return "";
+    if (rooms.length === 1) return rooms[0];
+    return compact || rooms.length > 2 ? `${rooms[0]} 等${rooms.length}处` : rooms.join(" / ");
   }
 
   function shortTimetableName(value, maxLength = 18) {
@@ -2850,9 +3454,11 @@
   }
 
   function compareLessons(a, b) {
+    const hasQuery = Boolean(cleanText(state.query));
     if (state.sort === "name") return a.name.localeCompare(b.name, "zh-Hans-CN") || a.no.localeCompare(b.no);
     if (state.sort === "credit") return b.credits - a.credits || a.name.localeCompare(b.name, "zh-Hans-CN");
     if (state.sort === "available") return availabilityRank(b) - availabilityRank(a) || a.name.localeCompare(b.name, "zh-Hans-CN");
+    if (hasQuery) return (b.__score || 0) - (a.__score || 0) || comparePlanGapLessons(a, b) || a.name.localeCompare(b.name, "zh-Hans-CN");
     return comparePlanGapLessons(a, b) || b.__score - a.__score || a.name.localeCompare(b.name, "zh-Hans-CN");
   }
 
@@ -2898,33 +3504,36 @@
     const sandboxConflict = inPlan && hasSandboxConflict(item);
     const planGap = hasCurriculumPlanGap(item);
     const actionsHtml = courseActionHtml(item, appliedConflicts);
-    const tags = [
+    const metaTags = [
+      item.teachers.join("、") || "教师未标明",
+      creditText(item),
       item.category,
       item.dept,
       item.gradeRecord,
       item.courseMoldName
     ].filter(Boolean);
+    const signalsHtml = cardSignalsHtml(item, inPlan, appliedConflicts, conflict, sandboxConflict);
+    const sched = buildCardScheduleView(item);
+    const hasExtraDetails = Boolean(sched.extraLines.length || item.preRequirement || item.remark || item.similarcourses || item.teachClassName);
 
     return `
       <article class="beams-card ${isFavorite ? "is-favorite" : ""} ${applied ? "is-applied-card" : ""} ${inPlan && !applied ? "is-in-plan" : ""} ${conflict ? "has-conflict" : ""} ${appliedConflicts.length ? "has-applied-conflict" : ""} ${sandboxConflict ? "has-sandbox-conflict" : ""} ${planGap ? "has-plan-gap" : ""}" data-lesson-id="${escapeHtml(item.id)}">
         <div class="beams-card-main">
-          <div class="beams-credit" title="${escapeHtml(creditText(item))}">${creditHtml(item)}</div>
           <div class="beams-course">
             <div class="beams-course-title">
               <strong title="${escapeHtml(item.name)}">${highlight(item.name || "未命名课程")}</strong>
-              <span>${escapeHtml(item.no || item.code)}</span>
+              <span class="beams-course-code beams-mono">${escapeHtml(item.no || item.code)}</span>
             </div>
-            <div class="beams-meta">${escapeHtml(item.teachers.join("、") || "未标明教师")}</div>
+            <div class="beams-meta">${escapeHtml(metaTags.join(" · "))}</div>
           </div>
           ${capacityHtml(item)}
         </div>
-        <div class="beams-tags">${tags.map((tag) => `<span>${escapeHtml(tag)}</span>`).join("")}</div>
-        ${statusBadgesHtml(item, inPlan, appliedConflicts)}
-        ${planBadgesHtml(item)}
-        ${scheduleHtml(item)}
-        ${item.preRequirement || item.remark || item.similarcourses || item.teachClassName ? `
+        ${signalsHtml}
+        ${sched.html}
+        ${hasExtraDetails ? `
           <details class="beams-detail">
-            <summary>详情</summary>
+            <summary>${sched.extraLines.length ? `其余 ${sched.extraLines.length} 段安排与选课备注` : "选课要求与备注"}</summary>
+            ${sched.extraLines.length ? `<ul class="beams-detail-times">${sched.extraLines.map((line) => `<li>${escapeHtml(line)}</li>`).join("")}</ul>` : ""}
             ${detailLine("面向", item.teachClassName)}
             ${detailLine("先修", item.preRequirement)}
             ${detailLine("备注", item.remark)}
@@ -2933,9 +3542,8 @@
         ` : ""}
         <div class="beams-actions">
           ${actionsHtml}
-          <button type="button" class="beams-plan-toggle ${applied ? "is-applied" : inPlan ? "is-active" : ""}" data-action="planToggle" title="${applied ? "已选；如需移除请退课" : inPlan ? "从工作区暂存移除" : "加入当前工作区"}">${applied ? "已选" : inPlan ? "已暂存" : "加暂存"}</button>
-          ${conflict ? '<span class="beams-warning">与收藏课程冲突</span>' : ""}
-          ${sandboxConflict ? '<span class="beams-warning">工作区冲突</span>' : ""}
+          <button type="button" class="beams-origin-action is-coursebench" data-action="openCourseBench" title="复制课程代码并打开 CourseBench 查评课">评课 ↗</button>
+          ${applied ? "" : `<button type="button" class="beams-plan-toggle ${inPlan ? "is-active" : ""}" data-action="planToggle" title="${inPlan ? "从当前方案暂存移除" : "加入当前方案暂存"}">${inPlan ? "已暂存" : "加暂存"}</button>`}
           <button type="button" class="beams-star" data-action="favorite" title="${isFavorite ? "取消收藏" : "收藏"}" aria-label="${isFavorite ? "取消收藏" : "收藏"}">${isFavorite ? "★" : "☆"}</button>
         </div>
       </article>
@@ -2944,6 +3552,47 @@
 
   function detailLine(label, value) {
     return value ? `<p><b>${escapeHtml(label)}：</b>${escapeHtml(value)}</p>` : "";
+  }
+
+  function cardSignalsHtml(item, inPlan, appliedConflicts, favoriteConflict, sandboxConflict) {
+    const signals = [];
+    if (item.elected || item.preElect) signals.push({ className: "is-applied", label: "已选" });
+    if (inPlan && !isAppliedLesson(item)) signals.push({ className: "is-staged", label: "暂存" });
+    if (appliedConflicts.length) {
+      const names = appliedConflicts.map((lesson) => `${lesson.no || lesson.code} ${lesson.name}`).join("；");
+      const first = appliedConflicts[0];
+      const shortLabel = appliedConflicts.length > 1 ?
+        `与 ${first.name || first.no} 等${appliedConflicts.length}门冲突` :
+        `与 ${first.name || first.no} 冲突`;
+      signals.push({
+        className: "is-time-conflict",
+        label: shortLabel,
+        title: `当前与以下已选课程时间冲突：${names}`
+      });
+    } else if (sandboxConflict) {
+      signals.push({ className: "is-time-conflict", label: "方案内冲突" });
+    } else if (favoriteConflict) {
+      signals.push({ className: "is-fav-conflict", label: "与收藏冲突" });
+    }
+    for (const match of curriculumPlanMatches(item).slice(0, 2)) {
+      signals.push({
+        className: match.kind === "required" ? "is-plan-required" : "is-plan-match",
+        label: match.label,
+        title: match.title || match.label,
+        category: match.kind === "group" ? match.category : ""
+      });
+    }
+    if (!signals.length) return "";
+    return `
+      <div class="beams-card-signals">
+        ${signals.map((sig) => `
+          <span class="beams-sig ${escapeHtml(sig.className)}"${sig.title ? ` title="${escapeHtml(sig.title)}"` : ""}>
+            <span>${escapeHtml(sig.label)}</span>
+            ${sig.category ? `<button type="button" class="beams-sig-mute" data-action="ignorePlanGroup" data-plan-group="${escapeHtml(sig.category)}" title="隐藏「${escapeHtml(sig.category)}」方向缺口提示" aria-label="隐藏「${escapeHtml(sig.category)}」缺口">×</button>` : ""}
+          </span>
+        `).join("")}
+      </div>
+    `;
   }
 
   function planBadgesHtml(item) {
@@ -2975,31 +3624,61 @@
     `;
   }
 
-  function scheduleHtml(item) {
-    const chips = compactScheduleChips(item);
-    const detailLines = scheduleDetailLines(item);
-    if (!chips.length && !detailLines.length) {
-      return '<div class="beams-schedule is-empty"><span class="beams-time-empty">未安排时间</span></div>';
+  function buildCardScheduleView(item) {
+    const arranged = Array.isArray(item.arrangeInfo) ? item.arrangeInfo : [];
+    const lines = [];
+    if (arranged.length) {
+      // Group matching (units + time + weeks + rooms) across weekdays (e.g. 周二/周四 1-2节)
+      const groups = new Map();
+      for (const slot of arranged) {
+        const dayIndex = Number(slot.weekDay);
+        const day = DAYS[dayIndex] || (slot.weekDay ? `周${slot.weekDay}` : "");
+        const s = Number(slot.startUnit);
+        const e = Number(slot.endUnit);
+        const units = Number.isFinite(s) && Number.isFinite(e) ? (s === e ? `${s}节` : `${Math.min(s, e)}-${Math.max(s, e)}节`) : "";
+        const time = formatTimeRange(slot.startTime, slot.endTime);
+        const weeksRaw = asText(slot.weekStateDigest).replace(/周$/g, "").trim();
+        const weeks = weeksRaw ? `${weeksRaw}周` : "";
+        const rooms = asText(slot.rooms) || asText(slot.room);
+        const sig = `${units}|${time}|${weeks}|${rooms}`;
+        const bucket = groups.get(sig) || { days: [], minDay: dayIndex || 99, minUnit: s || 99, units, time, weeks, rooms };
+        if (day && !bucket.days.includes(day)) bucket.days.push(day);
+        bucket.minDay = Math.min(bucket.minDay, dayIndex || 99);
+        bucket.minUnit = Math.min(bucket.minUnit, s || 99);
+        groups.set(sig, bucket);
+      }
+      const sorted = [...groups.values()].sort((a, b) => a.minDay - b.minDay || a.minUnit - b.minUnit);
+      for (const g of sorted) {
+        const dayLabel = g.days.join("/");
+        const slotHead = [dayLabel, g.units].filter(Boolean).join(" ");
+        const text = [slotHead, g.time, g.rooms, g.weeks].filter(Boolean).join(" · ");
+        if (text) lines.push(text);
+      }
+    } else {
+      lines.push(...scheduleDetailLines(item));
     }
 
-    const visibleChips = chips.slice(0, 4);
-    const moreCount = chips.length - visibleChips.length;
-    const chipsHtml = visibleChips.map((chip) => `
-      <span class="beams-time-chip" title="${escapeHtml(chip.title || chip.label)}">${escapeHtml(chip.label)}</span>
-    `).join("") + (moreCount > 0 ? `<span class="beams-time-chip is-more" title="${escapeHtml(chips.slice(4).map((chip) => chip.title || chip.label).join("；"))}">+${moreCount}</span>` : "");
-    const detailHtml = detailLines.length ? `
-      <details class="beams-schedule-more">
-        <summary>完整时间</summary>
-        <ul>${detailLines.map((line) => `<li>${escapeHtml(line)}</li>`).join("")}</ul>
-      </details>
-    ` : "";
+    const cleanLines = uniqueValues(lines);
+    if (!cleanLines.length) {
+      return {
+        html: '<div class="beams-schedule is-empty"><span class="beams-time-empty">时间地点待定</span></div>',
+        extraLines: []
+      };
+    }
+    const visible = cleanLines.slice(0, 2);
+    const extraLines = cleanLines.slice(2);
+    return {
+      html: `
+        <div class="beams-schedule">
+          ${visible.map((line) => `<div class="beams-sched-line beams-mono" title="${escapeHtml(line)}">${escapeHtml(line)}</div>`).join("")}
+        </div>
+      `,
+      extraLines
+    };
+  }
 
-    return `
-      <div class="beams-schedule">
-        ${chipsHtml ? `<div class="beams-time-chips">${chipsHtml}</div>` : ""}
-        ${detailHtml}
-      </div>
-    `;
+  function scheduleHtml(item) {
+    return buildCardScheduleView(item).html;
   }
 
   function compactScheduleChips(item) {
@@ -3149,7 +3828,7 @@
       });
     }
     actions.push({
-      label: "课程详情/大纲",
+      label: "大纲",
       kind: "detail",
       className: "is-detail",
       title: "打开 EAMS 课程详情/大纲"
@@ -3196,15 +3875,15 @@
       return `
         <div class="beams-capacity is-unknown">
           <strong>余量未知</strong>
-          <span>人数信息未检测到</span>
+          <span class="beams-mono">—</span>
         </div>
       `;
     }
-    const status = item.available > 0 ? `剩余 ${item.available} 位` : item.available === 0 ? "已满" : `超员 ${Math.abs(item.available)} 人`;
+    const status = item.available > 0 ? `余 ${item.available}` : item.available === 0 ? "已满" : `超员 ${Math.abs(item.available)}`;
     return `
       <div class="beams-capacity ${capacityClass(item)}">
-        <strong>${escapeHtml(status)}</strong>
-        <span>已选 ${escapeHtml(item.count)} 人 · 上限 ${escapeHtml(item.limit)} 人</span>
+        <strong><i class="beams-cap-dot" aria-hidden="true"></i>${escapeHtml(status)}</strong>
+        <span class="beams-mono">${escapeHtml(item.count)}/${escapeHtml(item.limit)}</span>
       </div>
     `;
   }
@@ -3239,19 +3918,26 @@
   function normalizePlanStore(raw) {
     const fallback = currentWorkspaceStore([]);
     if (!raw || !Array.isArray(raw.plans) || !raw.plans.length) return fallback;
-    const plans = raw.plans.map((plan, index) => ({
-      id: asText(plan.id) || `plan-${Date.now()}-${index}`,
-      name: "当前工作区",
-      lessonIds: uniqueValues(Array.isArray(plan.lessonIds) ? plan.lessonIds : [])
-    }));
+    const plans = raw.plans.slice(0, 8).map((plan, index) => {
+      const fallbackName = index === 0 ? "方案一（主力）" : `备选方案 ${index + 1}`;
+      const rawName = cleanText(plan.name);
+      return {
+        id: asText(plan.id) || `plan-${Date.now()}-${index}`,
+        name: rawName && rawName !== "当前工作区" ? rawName : fallbackName,
+        lessonIds: uniqueValues(Array.isArray(plan.lessonIds) ? plan.lessonIds : [])
+      };
+    });
     const active = plans.find((plan) => plan.id === raw.activeId) || plans[0];
-    return currentWorkspaceStore(active?.lessonIds || []);
+    return {
+      activeId: active.id,
+      plans
+    };
   }
 
   function currentWorkspaceStore(lessonIds = []) {
     return {
       activeId: "workspace",
-      plans: [{ id: "workspace", name: "当前工作区", lessonIds: uniqueValues(lessonIds) }]
+      plans: [{ id: "workspace", name: "方案一（主力）", lessonIds: uniqueValues(lessonIds) }]
     };
   }
 
@@ -3262,7 +3948,92 @@
 
   function activePlan() {
     planStore = normalizePlanStore(planStore);
-    return planStore.plans[0] || currentWorkspaceStore([]).plans[0];
+    return planStore.plans.find((plan) => plan.id === planStore.activeId) || planStore.plans[0];
+  }
+
+  function switchActivePlan(planId) {
+    if (!planId || planStore.activeId === planId) return;
+    if (!planStore.plans.some((plan) => plan.id === planId)) return;
+    planStore.activeId = planId;
+    writePlanStore();
+    pinnedTimetableBlockKey = "";
+    pinnedTimetableOverflowGroups.clear();
+    render();
+    toast(`已切换至「${activePlan()?.name}」`);
+  }
+
+  function createNewPlan() {
+    if (planStore.plans.length >= 8) {
+      toast("最多支持 8 套备选方案");
+      return;
+    }
+    const nextNum = planStore.plans.length + 1;
+    const newPlan = {
+      id: `plan-${Date.now()}`,
+      name: `备选方案 ${nextNum}`,
+      lessonIds: []
+    };
+    planStore.plans.push(newPlan);
+    planStore.activeId = newPlan.id;
+    writePlanStore();
+    render();
+    toast(`已新建「${newPlan.name}」`);
+  }
+
+  function renameCurrentPlan() {
+    const plan = activePlan();
+    if (!plan) return;
+    openNativeModal({
+      title: "重命名方案",
+      bodyHtml: `
+        <label class="beams-dialog-field">
+          <span>方案名称</span>
+          <input type="text" class="beams-dialog-input" data-modal-input="planName" maxlength="24" value="${escapeHtml(plan.name)}">
+        </label>
+      `,
+      actionsHtml: `
+        <button type="button" data-modal-action="cancel">取消</button>
+        <button type="button" class="is-primary" data-modal-action="save">保存名称</button>
+      `,
+      initialFocusSelector: '[data-modal-input="planName"]',
+      onAction: (action, { dialog, close }) => {
+        if (action === "cancel") {
+          close();
+          return;
+        }
+        if (action === "save") {
+          const val = cleanText(dialog.querySelector('[data-modal-input="planName"]')?.value || "");
+          if (val) {
+            plan.name = val.slice(0, 24);
+            writePlanStore();
+            render();
+            toast(`已重命名为「${plan.name}」`);
+          }
+          close();
+        }
+      }
+    });
+  }
+
+  async function deleteCurrentPlan() {
+    if (planStore.plans.length <= 1) return;
+    const plan = activePlan();
+    if (!plan) return;
+    const stagedCount = lessonsInPlan(plan).filter((item) => !isAppliedLesson(item)).length;
+    if (stagedCount > 0) {
+      const ok = await showSimpleConfirm({
+        title: "删除备选方案",
+        message: `方案「${plan.name}」包含 ${stagedCount} 门暂存课程，确认删除吗？（已选课程不受影响）`,
+        proceedLabel: "删除方案",
+        danger: true
+      });
+      if (!ok) return;
+    }
+    planStore.plans = planStore.plans.filter((item) => item.id !== plan.id);
+    planStore.activeId = planStore.plans[0].id;
+    writePlanStore();
+    render();
+    toast(`已删除方案「${plan.name}」`);
   }
 
   function activePlanLessonIds() {
@@ -3292,49 +4063,102 @@
     render();
   }
 
-  function showSimpleConfirm({ title, message, proceedLabel = "确认", cancelLabel = "取消", danger = false }) {
-    closeActionConfirm(false);
-
-    const overlay = document.createElement("div");
-    overlay.id = `${APP_ID}-confirm`;
-    overlay.className = "beams-confirm-overlay";
-    overlay.innerHTML = `
-      <section class="beams-confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="${APP_ID}-simple-confirm-title">
-        <div class="beams-confirm-head">
-          <strong id="${APP_ID}-simple-confirm-title">${escapeHtml(title || "确认操作")}</strong>
-          <button type="button" class="beams-confirm-close" data-simple-confirm-action="cancel" title="关闭">×</button>
-        </div>
-        <div class="beams-confirm-body">
-          <p class="beams-confirm-summary">${escapeHtml(message || "确认继续？")}</p>
-        </div>
-        <div class="beams-confirm-actions">
-          <button type="button" data-simple-confirm-action="cancel">${escapeHtml(cancelLabel)}</button>
-          <button type="button" class="${danger ? "is-danger" : "is-primary"}" data-simple-confirm-action="proceed">${escapeHtml(proceedLabel)}</button>
-        </div>
-      </section>
+  function openNativeModal({ className = "", title = "", bodyHtml = "", actionsHtml = "", initialFocusSelector = "", onAction = null, onDismiss = null }) {
+    closeActionConfirm();
+    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const dialog = document.createElement("dialog");
+    const titleId = `${APP_ID}-modal-title`;
+    dialog.id = `${APP_ID}-confirm`;
+    dialog.className = `beams-dialog ${className}`.trim();
+    dialog.setAttribute("aria-labelledby", titleId);
+    dialog.innerHTML = `
+      <div class="beams-confirm-head">
+        <strong id="${titleId}">${escapeHtml(title)}</strong>
+        <button type="button" class="beams-confirm-close" data-modal-action="dismiss" aria-label="关闭对话框" title="关闭">×</button>
+      </div>
+      <div class="beams-confirm-body">${bodyHtml}</div>
+      <div class="beams-confirm-actions">${actionsHtml}</div>
     `;
 
-    document.body.appendChild(overlay);
+    let closed = false;
+    const cleanup = (fromCancel = false) => {
+      if (closed) return;
+      closed = true;
+      if (dialog.open) dialog.close();
+      dialog.remove();
+      if (previousFocus && previousFocus.isConnected) {
+        try { previousFocus.focus({ preventScroll: true }); } catch {}
+      }
+      if (fromCancel && typeof onDismiss === "function") onDismiss();
+    };
 
-    return new Promise((resolve) => {
-      const finish = (value) => {
-        overlay.remove();
-        document.removeEventListener("keydown", onKeyDown, true);
-        resolve(value);
-      };
-      const onKeyDown = (event) => {
-        if (event.key === "Escape") finish(false);
-      };
-
-      overlay.addEventListener("click", (event) => {
+    dialog.addEventListener("cancel", (event) => {
+      event.preventDefault();
+      cleanup(true);
+    });
+    dialog.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && event.target.matches?.(".beams-dialog-input")) {
         event.preventDefault();
-        event.stopPropagation();
-        const action = event.target.closest("[data-simple-confirm-action]")?.dataset.simpleConfirmAction;
-        if (action === "cancel" || event.target === overlay) finish(false);
-        if (action === "proceed") finish(true);
+        const primary = dialog.querySelector(".beams-confirm-actions .is-primary");
+        primary?.click();
+      }
+    });
+    dialog.addEventListener("click", (event) => {
+      if (event.target === dialog) {
+        event.preventDefault();
+        cleanup(true);
+        return;
+      }
+      const actionEl = event.target.closest("[data-modal-action]");
+      if (!actionEl) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const action = actionEl.dataset.modalAction;
+      if (action === "dismiss") {
+        cleanup(true);
+        return;
+      }
+      if (typeof onAction === "function") {
+        onAction(action, { dialog, close: () => cleanup(false) });
+      }
+    });
+
+    document.body.appendChild(dialog);
+    if (typeof dialog.showModal === "function") {
+      dialog.showModal();
+    } else {
+      dialog.setAttribute("open", "");
+    }
+    const focusTarget = (initialFocusSelector && dialog.querySelector(initialFocusSelector)) ||
+      dialog.querySelector(".beams-confirm-actions button") ||
+      dialog.querySelector(".beams-confirm-close");
+    focusTarget?.focus();
+    return { dialog, close: () => cleanup(false) };
+  }
+
+  function showSimpleConfirm({ title, message, proceedLabel = "确认", cancelLabel = "取消", danger = false }) {
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (val, close) => {
+        if (settled) return;
+        settled = true;
+        close?.();
+        resolve(val);
+      };
+      openNativeModal({
+        title: title || "确认操作",
+        bodyHtml: `<p class="beams-confirm-summary">${escapeHtml(message || "确认继续？")}</p>`,
+        actionsHtml: `
+          <button type="button" data-modal-action="cancel">${escapeHtml(cancelLabel)}</button>
+          <button type="button" class="${danger ? "is-danger" : "is-primary"}" data-modal-action="proceed">${escapeHtml(proceedLabel)}</button>
+        `,
+        initialFocusSelector: '[data-modal-action="cancel"]',
+        onAction: (action, { close }) => {
+          if (action === "cancel") done(false, close);
+          if (action === "proceed") done(true, close);
+        },
+        onDismiss: () => done(false)
       });
-      document.addEventListener("keydown", onKeyDown, true);
-      overlay.querySelector('[data-simple-confirm-action="cancel"]')?.focus();
     });
   }
 
@@ -3452,11 +4276,20 @@
 
   function focusLessonCard(id) {
     if (!panel || !id) return;
-    const card = panel.querySelector(`.beams-card[data-lesson-id="${cssEscape(id)}"]`);
+    let card = panel.querySelector(`.beams-card[data-lesson-id="${cssEscape(id)}"]`);
     if (!card) {
       const item = lessonById(id);
-      toast(item ? `${item.name || item.no || item.code} 当前被筛选隐藏了。` : "当前列表里没有找到这门课。");
-      return;
+      if (!item) {
+        toast("当前列表里没有找到这门课。");
+        return;
+      }
+      clearFilters();
+      card = panel.querySelector(`.beams-card[data-lesson-id="${cssEscape(id)}"]`);
+      if (!card) {
+        toast(`未能在列表展示 ${item.name || item.no || item.code}`);
+        return;
+      }
+      toast(`已清除筛选并定位到：${item.name || item.no || item.code}`);
     }
 
     const listNode = panel.querySelector('[data-role="list"]');
@@ -3551,109 +4384,69 @@
   }
 
   function showActionConfirm(item, kind) {
-    closeActionConfirm(false);
-
     const actionName = actionKindName(kind);
     const isDrop = kind === "drop";
-    const overlay = document.createElement("div");
-    overlay.id = `${APP_ID}-confirm`;
-    overlay.className = "beams-confirm-overlay";
-    overlay.innerHTML = `
-      <section class="beams-confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="${APP_ID}-confirm-title">
-        <div class="beams-confirm-head">
-          <strong id="${APP_ID}-confirm-title">确认${escapeHtml(actionName)}</strong>
-          <button type="button" class="beams-confirm-close" data-confirm-action="cancel" title="关闭">×</button>
-        </div>
-        <div class="beams-confirm-body">
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (val, close) => {
+        if (settled) return;
+        settled = true;
+        close?.();
+        resolve(val);
+      };
+      openNativeModal({
+        title: `确认${actionName}`,
+        bodyHtml: `
           <p class="beams-confirm-summary">${escapeHtml(isDrop ? "退课会从当前已选课程中移除这门课。" : "选课会向 EAMS 提交这门课。")}</p>
           <dl>
             <div><dt>课程</dt><dd>${escapeHtml(item.name || "未命名课程")}</dd></div>
-            <div><dt>课号</dt><dd>${escapeHtml(item.no || item.code || item.id)}</dd></div>
+            <div><dt>课号</dt><dd class="beams-mono">${escapeHtml(item.no || item.code || item.id)}</dd></div>
             <div><dt>教师</dt><dd>${escapeHtml(item.teachers.join("、") || "未标明教师")}</dd></div>
             <div><dt>时间</dt><dd>${escapeHtml(item.scheduleText || "未安排时间地点")}</dd></div>
           </dl>
-        </div>
-        <div class="beams-confirm-actions">
-          <button type="button" data-confirm-action="cancel">取消</button>
-          <button type="button" class="${isDrop ? "is-danger" : "is-primary"}" data-confirm-action="proceed">确认${escapeHtml(actionName)}</button>
-        </div>
-      </section>
-    `;
-
-    document.body.appendChild(overlay);
-
-    return new Promise((resolve) => {
-      const finish = (value) => {
-        overlay.remove();
-        document.removeEventListener("keydown", onKeyDown, true);
-        resolve(value);
-      };
-      const onKeyDown = (event) => {
-        if (event.key === "Escape") finish(false);
-      };
-
-      overlay.addEventListener("click", (event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        const action = event.target.closest("[data-confirm-action]")?.dataset.confirmAction;
-        if (action === "cancel") finish(false);
-        if (action === "proceed") finish(true);
-        if (event.target === overlay) finish(false);
+        `,
+        actionsHtml: `
+          <button type="button" data-modal-action="cancel">取消</button>
+          <button type="button" class="${isDrop ? "is-danger" : "is-primary"}" data-modal-action="proceed">确认${escapeHtml(actionName)}</button>
+        `,
+        initialFocusSelector: '[data-modal-action="cancel"]',
+        onAction: (action, { close }) => {
+          if (action === "cancel") done(false, close);
+          if (action === "proceed") done(true, close);
+        },
+        onDismiss: () => done(false)
       });
-      document.addEventListener("keydown", onKeyDown, true);
-      overlay.querySelector('[data-confirm-action="cancel"]')?.focus();
     });
   }
 
   function closeActionConfirm() {
-    document.getElementById(`${APP_ID}-confirm`)?.remove();
+    const node = document.getElementById(`${APP_ID}-confirm`);
+    if (node) {
+      if (node.open && typeof node.close === "function") node.close();
+      node.remove();
+    }
   }
 
   function showActionResult(title, message, tone = "info") {
-    closeActionConfirm();
-
     const recoverable = isElectionMainPage() && /参数非法|入口|连接中断|登录状态|重新登录|会话|轮次|未开放|不在.*时间|通用错误页/.test(message);
-    const overlay = document.createElement("div");
-    overlay.id = `${APP_ID}-confirm`;
-    overlay.className = "beams-confirm-overlay";
-    overlay.innerHTML = `
-      <section class="beams-confirm-dialog beams-result-dialog is-${escapeHtml(tone)}" role="dialog" aria-modal="true" aria-labelledby="${APP_ID}-result-title">
-        <div class="beams-confirm-head">
-          <strong id="${APP_ID}-result-title">${escapeHtml(title)}</strong>
-          <button type="button" class="beams-confirm-close" data-result-action="close" title="关闭">×</button>
-        </div>
-        <div class="beams-confirm-body">
-          <p class="beams-result-message">${escapeHtml(message)}</p>
-        </div>
-        <div class="beams-confirm-actions">
-          ${recoverable ? '<button type="button" data-result-action="portal">准备页</button>' : ""}
-          ${recoverable ? '<button type="button" data-result-action="freshEnter">重新读入口</button>' : ""}
-          <button type="button" data-result-action="refresh">刷新页面</button>
-          <button type="button" class="is-primary" data-result-action="close">知道了</button>
-        </div>
-      </section>
-    `;
-
-    const close = () => {
-      overlay.remove();
-      document.removeEventListener("keydown", onKeyDown, true);
-    };
-    const onKeyDown = (event) => {
-      if (event.key === "Escape") close();
-    };
-
-    overlay.addEventListener("click", (event) => {
-      event.preventDefault();
-      event.stopPropagation();
-      const action = event.target.closest("[data-result-action]")?.dataset.resultAction;
-      if (action === "close" || event.target === overlay) close();
-      if (action === "refresh") location.reload();
-      if (action === "portal") location.assign(electionPortalUrl());
-      if (action === "freshEnter") refreshPortalEntryAndEnter(overlay);
+    openNativeModal({
+      className: `beams-result-dialog is-${tone}`,
+      title,
+      bodyHtml: `<p class="beams-result-message">${escapeHtml(message)}</p>`,
+      actionsHtml: `
+        ${recoverable ? '<button type="button" data-modal-action="portal">准备页</button>' : ""}
+        ${recoverable ? '<button type="button" data-modal-action="freshEnter">重新读入口</button>' : ""}
+        <button type="button" data-modal-action="refresh">刷新页面</button>
+        <button type="button" class="is-primary" data-modal-action="close">知道了</button>
+      `,
+      initialFocusSelector: '[data-modal-action="close"]',
+      onAction: (action, { dialog, close }) => {
+        if (action === "close") close();
+        if (action === "refresh") location.reload();
+        if (action === "portal") location.assign(electionPortalUrl());
+        if (action === "freshEnter") refreshPortalEntryAndEnter(dialog);
+      }
     });
-    document.addEventListener("keydown", onKeyDown, true);
-    document.body.appendChild(overlay);
-    overlay.querySelector('[data-result-action="close"]')?.focus();
   }
 
   function openDirectSyllabus(item) {
@@ -4584,7 +5377,11 @@
     Object.assign(state, {
       ...DEFAULT_STATE,
       collapsed: false,
-      showStagedOnTimetable: state.showStagedOnTimetable
+      showStagedOnTimetable: state.showStagedOnTimetable,
+      showEmptyWeekends: state.showEmptyWeekends,
+      ignoredPlanGroups: state.ignoredPlanGroups,
+      theme: state.theme,
+      filtersOpen: state.filtersOpen
     });
     applyStateToControls();
     render();
@@ -4767,7 +5564,7 @@
       `${APP_ID}-confirm`
     ]);
     for (const node of [...document.body.children]) {
-      if (keep.has(node.id) || node.classList.contains("beams-toast") || node.classList.contains("beams-confirm-overlay")) {
+      if (keep.has(node.id) || node.classList.contains("beams-toast") || node.classList.contains("beams-confirm-overlay") || node.classList.contains("beams-dialog")) {
         node.classList.remove("better-eams-page-hidden");
       } else {
         node.classList.add("better-eams-page-hidden");
@@ -5017,21 +5814,41 @@
     style.textContent = `
       #better-eams-panel {
         --beams-bg: #ffffff;
-        --beams-panel: #f7f8fa;
-        --beams-text: #172033;
-        --beams-muted: #637083;
-        --beams-border: #d8dee8;
-        --beams-accent: #0f766e;
-        --beams-accent-soft: #d8f3ee;
-        --beams-danger: #b42318;
-        --beams-warning: #b45309;
-        --beams-open: #0f766e;
+        --beams-canvas: #f6f6f3;
+        --beams-panel: #fafaf8;
+        --beams-text: #18181b;
+        --beams-subtext: #4a4943;
+        --beams-muted: #69675f;
+        --beams-border: #e4e3dc;
+        --beams-border-subtle: #f0efe9;
+        --beams-border-strong: #cbc9bf;
+        --beams-accent: #18181b;
+        --beams-accent-fg: #ffffff;
+        --beams-accent-hover: #2f2f35;
+        --beams-accent-soft: #f0efe9;
+        --beams-sage: #15803d;
+        --beams-sage-bg: #eff7f2;
+        --beams-sage-border: #bbf7d0;
+        --beams-cobalt: #1d4ed8;
+        --beams-cobalt-bg: #eff4ff;
+        --beams-cobalt-border: #93c5fd;
+        --beams-danger: #b91c1c;
+        --beams-danger-bg: #fef2f2;
+        --beams-danger-border: #e7b9b9;
+        --beams-warning: #a16207;
+        --beams-warning-bg: #fefce8;
+        --beams-warning-border: #fde68a;
+        --beams-open: #15803d;
+        --beams-fav-bg: #fcfcfa;
+        --beams-preview-bg: #fffef7;
+        --beams-disabled-bg: #f3f2ed;
+        --beams-backtop-bg: rgba(255, 255, 255, 0.94);
         position: relative;
         left: 50%;
         z-index: 30;
         width: calc(100vw - 8px);
         max-width: none;
-        height: min(920px, calc(100vh - 24px));
+        height: min(940px, calc(100vh - 20px));
         margin: 8px 0 12px calc(-50vw + 4px);
         display: flex;
         flex-direction: column;
@@ -5039,15 +5856,55 @@
         color: var(--beams-text);
         background: var(--beams-bg);
         border: 1px solid var(--beams-border);
-        border-radius: 8px;
-        box-shadow: 0 12px 30px rgba(15, 23, 42, 0.10);
-        font: 12px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+        border-radius: 6px;
+        box-shadow: 0 8px 24px rgba(24, 24, 27, 0.08);
+        font: 12.5px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      }
+      html[data-beams-theme="dark"] #better-eams-panel,
+      html[data-beams-theme="dark"] dialog.beams-dialog,
+      html[data-beams-theme="dark"] #better-eams-portal,
+      html[data-beams-theme="dark"] #better-eams-recovery {
+        --beams-bg: #111113;
+        --beams-canvas: #0a0a0c;
+        --beams-panel: #18181b;
+        --beams-text: #f4f4f5;
+        --beams-subtext: #d4d4d8;
+        --beams-muted: #9ca3af;
+        --beams-border: #27272a;
+        --beams-border-subtle: #1f1f23;
+        --beams-border-strong: #3f3f46;
+        --beams-accent: #f4f4f5;
+        --beams-accent-fg: #111113;
+        --beams-accent-hover: #e4e4e7;
+        --beams-accent-soft: #222226;
+        --beams-sage: #4ade80;
+        --beams-sage-bg: rgba(22, 163, 74, 0.16);
+        --beams-sage-border: rgba(74, 222, 128, 0.35);
+        --beams-cobalt: #60a5fa;
+        --beams-cobalt-bg: rgba(37, 99, 235, 0.18);
+        --beams-cobalt-border: rgba(96, 165, 250, 0.38);
+        --beams-danger: #f87171;
+        --beams-danger-bg: rgba(220, 38, 38, 0.16);
+        --beams-danger-border: rgba(248, 113, 113, 0.38);
+        --beams-warning: #fbbf24;
+        --beams-warning-bg: rgba(217, 119, 6, 0.16);
+        --beams-warning-border: rgba(251, 191, 36, 0.35);
+        --beams-open: #4ade80;
+        --beams-fav-bg: #16161a;
+        --beams-preview-bg: #1b1811;
+        --beams-disabled-bg: #18181b;
+        --beams-backtop-bg: rgba(24, 24, 27, 0.94);
+        color-scheme: dark;
+      }
+      html[data-beams-theme="dark"].better-eams-full-app,
+      html[data-beams-theme="dark"].better-eams-full-app body {
+        background: #0a0a0c !important;
       }
       html.better-eams-full-app,
       html.better-eams-full-app body {
         min-height: 100%;
         margin: 0 !important;
-        background: #eef2f7 !important;
+        background: #f6f6f3 !important;
       }
       html.better-eams-full-app body {
         overflow: hidden;
@@ -5062,133 +5919,317 @@
         box-shadow: none;
       }
       #better-eams-panel * { box-sizing: border-box; }
+      #better-eams-panel [hidden] { display: none !important; }
+      #better-eams-panel .beams-mono {
+        font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+        font-variant-numeric: tabular-nums;
+      }
       #better-eams-panel button,
       #better-eams-panel input,
       #better-eams-panel select {
         font: inherit;
       }
+      #better-eams-panel :is(button, a, input, select, summary, [tabindex="0"]):focus-visible {
+        outline: 2px solid var(--beams-accent);
+        outline-offset: 2px;
+      }
       #better-eams-panel button {
         border: 1px solid var(--beams-border);
         border-radius: 6px;
-        background: #fff;
+        background: var(--beams-bg);
         color: var(--beams-text);
         cursor: pointer;
+        transition: border-color .12s ease, background-color .12s ease, color .12s ease;
       }
-      #better-eams-panel button:hover {
-        border-color: var(--beams-accent);
-        color: var(--beams-accent);
+      #better-eams-panel button:hover:not(:disabled) {
+        border-color: var(--beams-border-strong);
+        background: var(--beams-panel);
       }
       .beams-head {
+        flex: 0 0 auto;
         display: flex;
+        flex-wrap: wrap;
         align-items: center;
-        gap: 8px;
-        padding: 8px 10px;
+        gap: 8px 12px;
+        min-height: 46px;
+        padding: 7px 14px;
         border-bottom: 1px solid var(--beams-border);
-        background: var(--beams-panel);
-        border-radius: 8px 8px 0 0;
+        background: var(--beams-bg);
       }
-      .beams-icon {
-        width: 32px;
-        height: 28px;
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-        background: var(--beams-accent) !important;
-        border-color: var(--beams-accent) !important;
-        border-radius: 6px;
-        color: #fff !important;
-        font-weight: 700;
+      .beams-brand {
+        display: flex;
+        align-items: baseline;
+        gap: 8px;
       }
       .beams-title {
-        min-width: 0;
-        flex: 1;
         display: flex;
-        flex-direction: column;
+        align-items: baseline;
+        gap: 7px;
       }
-      .beams-title strong {
-        font-size: 14px;
+      .beams-title h1 {
+        margin: 0;
+        font-size: 14.5px;
+        font-weight: 700;
+        letter-spacing: -0.02em;
+        color: var(--beams-text);
       }
-      .beams-title span {
+      .beams-head-sep {
+        color: var(--beams-border-strong);
+      }
+      .beams-head-sub {
         color: var(--beams-muted);
-        font-size: 11px;
+        font-size: 12px;
+        font-variant-numeric: tabular-nums;
+      }
+      .beams-version-tag {
+        font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, monospace;
+        font-size: 10.5px;
+        color: var(--beams-muted);
+      }
+      .beams-page-meta {
+        margin-left: auto;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px 14px;
+        color: var(--beams-subtext);
+        font-size: 12px;
+      }
+      .beams-meta-student {
+        color: var(--beams-muted);
+        white-space: nowrap;
+      }
+      .beams-meta-credit {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        white-space: nowrap;
+      }
+      .beams-credit-text b {
+        font-weight: 600;
+        color: var(--beams-text);
+        margin-right: 3px;
+      }
+      .beams-credit-bar {
+        display: inline-block;
+        width: 52px;
+        height: 5px;
+        border-radius: 99px;
+        background: var(--beams-border);
+        overflow: hidden;
+      }
+      .beams-credit-bar i {
+        display: block;
+        height: 100%;
+        border-radius: inherit;
+        background: var(--beams-accent);
+      }
+      .beams-credit-bar i.is-over {
+        background: var(--beams-danger);
+      }
+      .beams-meta-link {
+        display: inline-flex;
+        align-items: center;
+        min-height: 28px;
+        padding: 0 9px;
+        border: 1px solid var(--beams-border);
+        border-radius: 6px;
+        color: var(--beams-text);
+        background: var(--beams-bg);
+        font-size: 12px;
+        font-weight: 500;
+        text-decoration: none;
+        white-space: nowrap;
+      }
+      .beams-meta-link:hover {
+        border-color: var(--beams-border-strong);
+        background: var(--beams-panel);
       }
       .beams-mini {
-        height: 28px;
-        padding: 0 8px;
+        min-height: 28px;
+        padding: 0 10px;
+        font-size: 12px;
       }
       .beams-body {
         min-height: 0;
         flex: 1;
         display: grid;
-        grid-template-columns: minmax(470px, 45vw) minmax(470px, 1fr);
-        gap: 8px;
-        padding: 9px;
+        grid-template-columns: minmax(470px, 45.5vw) minmax(470px, 1fr);
+        gap: 0;
+        padding: 0;
+        background: var(--beams-canvas);
         overflow: hidden;
       }
       .beams-left-pane,
       .beams-right-pane {
+        position: relative;
         min-width: 0;
         min-height: 0;
         display: flex;
         flex-direction: column;
-        gap: 8px;
         overflow: hidden;
       }
       .beams-left-pane {
-        align-self: stretch;
+        background: var(--beams-bg);
+        border-right: 1px solid var(--beams-border);
       }
       .beams-right-pane {
-        align-self: stretch;
+        background: var(--beams-canvas);
       }
-      .beams-page-meta {
+      .beams-right-toolbar {
         flex: 0 0 auto;
         display: flex;
+        flex-direction: column;
+        gap: 7px;
+        padding: 9px 14px;
+        border-bottom: 1px solid var(--beams-border);
+        background: var(--beams-bg);
+      }
+      .beams-search-row {
+        display: flex;
         flex-wrap: wrap;
-        gap: 5px;
-        border: 1px solid var(--beams-border);
-        border-radius: 8px;
-        padding: 5px 7px;
-        background: #f8fafc;
-        color: var(--beams-muted);
+        align-items: center;
+        gap: 6px;
       }
-      .beams-page-meta span {
+      .beams-search-box {
+        flex: 1 1 210px;
         min-width: 0;
-        display: inline-flex;
-        align-items: baseline;
-        gap: 4px;
-        border-radius: 999px;
-        padding: 1px 6px;
-        background: #fff;
-        line-height: 1.45;
-        overflow-wrap: anywhere;
       }
-      .beams-page-meta b {
-        color: var(--beams-text);
-        font-weight: 600;
-      }
-      .beams-page-meta a {
-        color: var(--beams-accent);
-        text-decoration: none;
-      }
-      .beams-search-row input {
+      .beams-search-box input {
         width: 100%;
-        height: 31px;
+        height: 32px;
+        border: 1px solid var(--beams-border-strong);
+        border-radius: 6px;
+        padding: 0 10px;
+        background: var(--beams-bg);
+        color: var(--beams-text);
+      }
+      .beams-search-box input:focus {
+        border-color: var(--beams-accent);
+        outline: none;
+      }
+      .beams-sort-inline {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        height: 32px;
+        padding: 0 8px;
         border: 1px solid var(--beams-border);
         border-radius: 6px;
-        padding: 0 8px;
-        outline: none;
-        background: #fff;
-        color: var(--beams-text);
+        background: var(--beams-panel);
+        color: var(--beams-muted);
+        font-size: 12px;
       }
-      .beams-search-row input:focus,
-      .beams-field select:focus {
+      .beams-sort-inline select {
+        height: 26px;
+        border: 0;
+        background: transparent;
+        color: var(--beams-text);
+        font-weight: 500;
+        cursor: pointer;
+        outline: none;
+      }
+      .beams-filter-toggle-btn {
+        min-height: 32px;
+        padding: 0 10px;
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        font-weight: 500;
+      }
+      .beams-filter-toggle-btn.is-active {
         border-color: var(--beams-accent);
-        box-shadow: 0 0 0 2px rgba(15, 118, 110, 0.16);
+        background: var(--beams-accent-soft);
+      }
+      .beams-filter-count {
+        min-width: 17px;
+        height: 17px;
+        padding: 0 4px;
+        border-radius: 4px;
+        background: var(--beams-accent);
+        color: var(--beams-accent-fg);
+        font-size: 10.5px;
+        font-variant-numeric: tabular-nums;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .beams-clear-btn {
+        min-height: 32px;
+        padding: 0 9px;
+        color: var(--beams-muted);
+      }
+      .beams-toggles {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+      }
+      .beams-toggle-pill {
+        min-height: 26px;
+        padding: 0 9px;
+        border: 1px solid var(--beams-border);
+        border-radius: 6px;
+        background: var(--beams-bg);
+        color: var(--beams-subtext);
+        font-size: 12px;
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        cursor: pointer;
+        user-select: none;
+        white-space: nowrap;
+        transition: border-color .12s ease, background-color .12s ease, color .12s ease;
+      }
+      .beams-toggle-pill input {
+        margin: 0;
+        accent-color: var(--beams-accent);
+        cursor: pointer;
+      }
+      .beams-toggle-pill:hover {
+        border-color: var(--beams-border-strong);
+      }
+      .beams-toggle-pill.is-checked {
+        border-color: var(--beams-accent);
+        background: var(--beams-accent);
+        color: var(--beams-accent-fg);
+      }
+      .beams-toggle-pill.is-checked input {
+        accent-color: var(--beams-accent-fg);
+      }
+      .beams-active-filters {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 5px;
+      }
+      .beams-filter-chip {
+        min-height: 24px;
+        padding: 0 7px;
+        border-color: var(--beams-border-strong) !important;
+        border-radius: 4px !important;
+        background: var(--beams-accent-soft) !important;
+        color: var(--beams-text) !important;
+        font-size: 11.5px;
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+      }
+      .beams-chip-x {
+        color: var(--beams-muted);
+        font-size: 13px;
+        line-height: 1;
+      }
+      .beams-controls-drawer {
+        border: 1px solid var(--beams-border);
+        border-radius: 6px;
+        padding: 9px 10px;
+        background: var(--beams-panel);
       }
       .beams-controls {
         display: grid;
-        grid-template-columns: repeat(5, minmax(104px, 1fr));
-        gap: 6px;
+        grid-template-columns: repeat(4, minmax(105px, 1fr));
+        gap: 8px;
       }
       .beams-field {
         min-width: 0;
@@ -5203,297 +6244,471 @@
       .beams-field select {
         min-width: 0;
         height: 28px;
-        border: 1px solid var(--beams-border);
+        border: 1px solid var(--beams-border-strong);
         border-radius: 6px;
-        background: #fff;
+        padding: 0 6px;
+        background: var(--beams-bg);
         color: var(--beams-text);
       }
-      .beams-toggles,
-      .beams-tools {
+      .beams-field select:focus {
+        border-color: var(--beams-accent);
+        outline: none;
+      }
+      .beams-ignored-plan-bar {
+        margin-top: 8px;
+        padding-top: 7px;
+        border-top: 1px solid var(--beams-border);
         display: flex;
         flex-wrap: wrap;
         align-items: center;
-        gap: 6px;
-      }
-      .beams-toggles label {
+        gap: 5px;
+        font-size: 11.5px;
         color: var(--beams-muted);
-        white-space: nowrap;
       }
-      .beams-tools button {
-        height: 27px;
+      .beams-ignored-chip,
+      .beams-ignored-reset {
+        min-height: 24px;
         padding: 0 7px;
-      }
-      .beams-tools button.is-staged-visibility-active {
-        border-color: #7dd3fc;
-        background: #e0f2fe;
-        color: #075985;
-      }
-      .beams-tools .beams-apply-plan {
-        border-color: var(--beams-accent);
-        background: var(--beams-accent);
-        color: #fff;
-      }
-      .beams-tools .beams-apply-plan:hover {
-        color: #fff;
-        filter: brightness(0.96);
-      }
-      .beams-plan-picker {
-        display: inline-flex;
-        align-items: center;
-        gap: 6px;
-        color: var(--beams-muted);
-      }
-      .beams-plan-picker select {
-        min-width: 112px;
-        height: 30px;
+        font-size: 11px;
+        background: var(--beams-bg) !important;
       }
       .beams-sandbox-summary {
+        position: relative;
         flex: 0 0 auto;
+        border-top: 1px solid var(--beams-border);
+        padding: 7px 12px;
+        background: var(--beams-panel);
+        color: var(--beams-subtext);
+      }
+      .beams-sandbox-bar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px 10px;
+      }
+      .beams-sandbox-left {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px 10px;
+        min-width: 0;
+      }
+      .beams-plan-switcher {
+        display: inline-flex;
+        align-items: center;
+        gap: 3px;
+      }
+      .beams-plan-select {
+        max-width: 132px;
+        height: 28px;
+        border: 1px solid var(--beams-border-strong);
+        border-radius: 6px;
+        padding: 0 6px;
+        background: var(--beams-bg);
+        color: var(--beams-text);
+        font-size: 12px;
+        font-weight: 500;
+      }
+      .beams-plan-icon-btn {
+        min-width: 26px;
+        min-height: 28px;
+        padding: 0 6px;
+        font-size: 11px;
+      }
+      .beams-plan-icon-btn.is-danger-subtle {
+        color: var(--beams-danger) !important;
+        border-color: var(--beams-danger-border) !important;
+      }
+      .beams-sandbox-metrics {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 5px 8px;
+        font-size: 12px;
+      }
+      .beams-sandbox-stat {
+        color: var(--beams-text);
+        white-space: nowrap;
+      }
+      .beams-sandbox-stat.is-staged {
+        color: var(--beams-cobalt);
+        font-weight: 500;
+      }
+      .beams-sandbox-stat.is-muted {
+        color: var(--beams-muted);
+      }
+      .beams-muted-num {
+        color: var(--beams-muted);
+      }
+      .beams-sandbox-ok {
+        color: var(--beams-sage);
+        font-size: 11.5px;
+      }
+      .beams-sandbox-conflict-count {
+        color: var(--beams-danger);
+        font-weight: 500;
+        font-size: 11.5px;
+      }
+      .beams-sandbox-actions {
         display: flex;
         flex-wrap: wrap;
         align-items: center;
         gap: 5px;
-        border: 1px solid #bae6fd;
-        border-radius: 8px;
-        padding: 5px 7px;
-        background: #f0f9ff;
-        color: #075985;
       }
-      .beams-sandbox-main {
+      .beams-sandbox-actions button {
+        min-height: 28px;
+        padding: 0 8px;
+        font-size: 12px;
+      }
+      .beams-roster-toggle.is-open {
+        border-color: var(--beams-accent);
+        background: var(--beams-accent-soft);
+        font-weight: 500;
+      }
+      .beams-staged-vis-btn.is-staged-visibility-active {
+        border-color: var(--beams-cobalt-border);
+        background: var(--beams-cobalt-bg);
+        color: var(--beams-cobalt);
+      }
+      .beams-sandbox-actions .beams-apply-plan:not(:disabled) {
+        border-color: var(--beams-accent);
+        background: var(--beams-accent);
+        color: var(--beams-accent-fg);
+        font-weight: 500;
+      }
+      .beams-sandbox-actions .beams-apply-plan:not(:disabled):hover {
+        background: var(--beams-accent-hover);
+      }
+      .beams-sandbox-actions button:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+        background: var(--beams-disabled-bg);
+        color: var(--beams-muted);
+      }
+      .beams-plan-roster-drawer {
+        position: absolute;
+        left: 10px;
+        right: 10px;
+        bottom: calc(100% + 6px);
+        z-index: 25;
+        max-height: min(360px, 50vh);
+        overflow-y: auto;
+        border: 1px solid var(--beams-border-strong);
+        border-radius: 6px;
+        padding: 10px 12px;
+        background: var(--beams-bg);
+        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.24);
+      }
+      .beams-roster-drawer-head {
         display: flex;
-        flex-wrap: wrap;
-        gap: 5px;
-        align-items: baseline;
-        width: 100%;
+        align-items: center;
+        gap: 8px;
+        padding-bottom: 7px;
+        margin-bottom: 6px;
+        border-bottom: 1px solid var(--beams-border);
       }
-      .beams-sandbox-main strong {
-        color: #0f172a;
+      .beams-roster-drawer-head strong {
+        font-size: 13px;
+        color: var(--beams-text);
       }
-      .beams-sandbox-main > span,
-      .beams-plan-roster li span {
-        border-radius: 999px;
-        padding: 1px 6px;
-        font-size: 11px;
-        line-height: 1.4;
+      .beams-roster-drawer-head span {
+        font-size: 11.5px;
+        color: var(--beams-muted);
       }
-      .beams-sandbox-main > span {
-        background: rgba(255,255,255,.72);
+      .beams-roster-close {
+        margin-left: auto;
+        min-width: 28px;
+        min-height: 28px;
+        padding: 0;
+        font-size: 16px;
+        line-height: 1;
       }
-      .beams-sandbox-main .is-applied,
-      .beams-plan-roster .is-applied {
-        background: #dcfce7;
-        color: #047857;
-      }
-      .beams-sandbox-main .is-staged,
-      .beams-plan-roster .is-staged {
-        background: #e0f2fe;
-        color: #0369a1;
-      }
-      .beams-sandbox-main .is-system-only {
-        background: #fef3c7;
-        color: #92400e;
-      }
-      .beams-sandbox-ok {
-        color: #047857;
-      }
-      .beams-sandbox-conflicts summary,
-      .beams-plan-roster summary {
-        cursor: pointer;
-      }
-      .beams-sandbox-conflicts summary {
+      .beams-sandbox-conflicts {
+        margin-bottom: 8px;
+        padding: 7px 9px;
+        border: 1px solid var(--beams-danger-border);
+        border-radius: 6px;
+        background: var(--beams-danger-bg);
         color: var(--beams-danger);
         font-size: 12px;
       }
-      .beams-sandbox-conflicts ul,
-      .beams-plan-roster ul {
+      .beams-sandbox-conflicts ul {
         margin: 4px 0 0;
-        padding-left: 18px;
+        padding-left: 16px;
       }
-      .beams-plan-roster {
-        width: 100%;
+      .beams-plan-roster-list {
+        list-style: none;
+        margin: 0;
+        padding: 0;
       }
-      .beams-plan-roster li {
+      .beams-plan-roster-list li {
         display: flex;
-        flex-wrap: wrap;
         align-items: center;
-        gap: 5px;
+        gap: 8px;
+        min-height: 32px;
+        padding: 4px 0;
+        border-bottom: 1px solid var(--beams-border-subtle);
       }
-      .beams-plan-roster li + li {
-        margin-top: 3px;
+      .beams-plan-roster-list li:last-child {
+        border-bottom: 0;
       }
-      .beams-plan-roster li strong {
+      .beams-roster-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        flex: 0 0 auto;
+        background: var(--beams-muted);
+      }
+      .beams-roster-dot.is-applied {
+        background: #16a34a;
+      }
+      .beams-roster-dot.is-staged {
+        background: #2563eb;
+      }
+      .beams-roster-jump {
+        flex: 1;
+        min-width: 0;
+        min-height: 28px;
+        padding: 2px 6px !important;
+        border: 0 !important;
+        background: transparent !important;
+        text-align: left;
+        display: flex;
+        align-items: baseline;
+        gap: 7px;
+      }
+      .beams-roster-jump:hover {
+        background: var(--beams-panel) !important;
+      }
+      .beams-roster-jump span {
+        color: var(--beams-muted);
+        font-size: 11px;
+        flex: 0 0 auto;
+      }
+      .beams-roster-jump strong {
         min-width: 0;
         font-weight: 500;
-        overflow-wrap: anywhere;
+        color: var(--beams-text);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
       }
-      .beams-plan-roster em {
-        color: #64748b;
+      .beams-plan-roster-list em {
+        flex: 0 0 auto;
         font-style: normal;
-      }
-      .beams-plan-roster button {
-        height: 21px;
-        padding: 0 5px;
         font-size: 11px;
+        color: var(--beams-muted);
+        font-variant-numeric: tabular-nums;
+      }
+      .beams-roster-action {
+        flex: 0 0 auto;
+        min-height: 26px;
+        min-width: 44px;
+        padding: 0 8px;
+        font-size: 11.5px;
+      }
+      .beams-roster-action.is-drop {
+        color: var(--beams-danger);
+        border-color: #e7b9b9;
       }
       .beams-timetable {
         min-height: 0;
         flex: 1 1 auto;
         display: flex;
         flex-direction: column;
-        border: 1px solid var(--beams-border);
-        border-radius: 8px;
-        padding: 6px;
+        padding: 9px 12px 0;
         overflow: hidden;
-        background: #fff;
+        background: var(--beams-bg);
       }
       .beams-timetable-head {
+        flex: 0 0 auto;
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+        margin-bottom: 6px;
+      }
+      .beams-timetable-head-row {
         display: flex;
         flex-wrap: wrap;
         align-items: center;
-        gap: 6px;
-        margin-bottom: 6px;
-        min-height: 22px;
-      }
-      .beams-preview-row {
-        flex: 0 0 100%;
-        display: flex;
-        align-items: center;
-        min-height: 18px;
-        overflow: hidden;
+        gap: 8px;
       }
       .beams-timetable-head strong {
         font-size: 13px;
+        font-weight: 600;
       }
-      .beams-timetable-head span,
-      .beams-timetable-unscheduled {
+      .beams-timetable-sub {
         color: var(--beams-muted);
+        font-size: 11.5px;
+        font-variant-numeric: tabular-nums;
+      }
+      .beams-timetable-legend {
+        margin-left: auto;
+        display: inline-flex;
+        align-items: center;
+        gap: 9px;
+      }
+      .beams-weekend-toggle {
+        min-height: 24px;
+        padding: 0 7px;
+        font-size: 11px;
+        color: var(--beams-muted) !important;
+      }
+      .beams-weekend-toggle.is-active {
+        border-color: var(--beams-border-strong) !important;
+        background: var(--beams-accent-soft) !important;
+        color: var(--beams-text) !important;
+      }
+      .beams-weekend-toggle:disabled {
+        opacity: 0.65;
+        cursor: default;
+      }
+      .beams-preview-row {
+        min-height: 20px;
+        display: flex;
+        align-items: center;
+        overflow: hidden;
       }
       .beams-calendar-legend {
         display: inline-flex;
         align-items: center;
         gap: 4px;
+        color: var(--beams-muted);
         font-size: 11px;
       }
       .beams-calendar-legend b {
-        width: 10px;
-        height: 10px;
-        border-radius: 3px;
+        width: 8px;
+        height: 8px;
+        border-radius: 2px;
       }
       .beams-calendar-legend b.is-applied {
-        background: #dcfce7;
-        border-left: 3px solid #059669;
-      }
-      .beams-calendar-legend b.is-staged {
-        background: #e0f2fe;
-        border-left: 3px solid #0284c7;
+        background: #16a34a;
       }
       .beams-calendar-legend b.is-staged-overlay {
-        background: rgba(224, 242, 254, 0.44);
-        border-left: 3px solid rgba(2, 132, 199, 0.72);
+        background: #2563eb;
       }
       .beams-calendar-legend b.is-preview {
-        background: rgba(254, 243, 199, 0.56);
-        border: 1px dashed rgba(217, 119, 6, 0.58);
-      }
-      .beams-staged-hint {
-        display: inline-flex;
-        align-items: center;
-        border-radius: 999px;
-        padding: 1px 7px;
-        background: #eff6ff;
-        color: #1d4ed8 !important;
-        font-size: 11px;
-        line-height: 1.2;
-        height: 18px;
-        box-sizing: border-box;
+        background: var(--beams-warning-bg);
+        border: 1px dashed var(--beams-warning);
       }
       .beams-preview-label {
         display: inline-flex;
         align-items: center;
         max-width: 100%;
-        border-radius: 999px;
-        padding: 1px 7px;
-        background: #fef3c7;
-        color: #92400e !important;
-        font-size: 11px;
-        line-height: 1.2;
-        height: 18px;
-        box-sizing: border-box;
+        font-size: 11.5px;
+        line-height: 1.3;
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
       }
-      .beams-preview-label.is-empty {
-        visibility: hidden;
+      .beams-preview-label.is-idle {
+        color: var(--beams-muted);
+      }
+      .beams-preview-label.is-previewing {
+        padding: 1px 7px;
+        border-radius: 4px;
+        background: var(--beams-warning-bg);
+        color: var(--beams-warning);
+        font-weight: 500;
+      }
+      .beams-preview-label.is-slot-filter {
+        padding: 1px 7px;
+        border-radius: 4px;
+        background: var(--beams-accent-soft);
+        color: var(--beams-text);
+        font-weight: 500;
+      }
+      .beams-calendar-wrap {
+        position: relative;
+        min-height: 0;
+        flex: 1 1 auto;
+        display: flex;
+        flex-direction: column;
       }
       .beams-calendar-scroll {
         min-height: 0;
         flex: 1 1 auto;
-        border: 1px solid var(--beams-border);
-        border-radius: 7px;
+        border-top: 1px solid var(--beams-border);
         overflow-x: hidden;
         overflow-y: auto;
-        background: #fff;
+        background: var(--beams-bg);
       }
       .beams-calendar-head-row {
         position: sticky;
         top: 0;
         z-index: 5;
         display: grid;
-        grid-template-columns: 38px repeat(7, minmax(0, 1fr));
+        grid-template-columns: 46px repeat(var(--beams-day-cols, 5), minmax(0, 1fr));
         min-width: 0;
         border-bottom: 1px solid var(--beams-border);
-        background: #f8fafc;
+        background: var(--beams-panel);
       }
       .beams-calendar-axis-head,
       .beams-day-head {
-        min-height: 24px;
-        border-right: 1px solid var(--beams-border);
-      }
-      .beams-day-head {
+        min-height: 25px;
         display: flex;
         align-items: center;
         justify-content: center;
-        color: #475569;
-        font-size: 10px;
-        font-weight: 600;
+        border-right: 1px solid var(--beams-border-subtle);
+        color: var(--beams-muted);
+        font-size: 11px;
+        font-weight: 500;
+      }
+      .beams-calendar-axis-head {
+        border-right-color: var(--beams-border);
+      }
+      .beams-day-head:last-child {
+        border-right: 0;
       }
       .beams-calendar-body {
         display: grid;
-        grid-template-columns: 38px repeat(7, minmax(0, 1fr));
+        grid-template-columns: 46px repeat(var(--beams-day-cols, 5), minmax(0, 1fr));
         min-width: 0;
-        height: var(--beams-calendar-height, 390px);
+        height: var(--beams-calendar-height, 429px);
         position: relative;
       }
       .beams-calendar-axis,
       .beams-calendar-day-column {
         position: relative;
-        height: var(--beams-calendar-height, 390px);
-        border-right: 1px solid var(--beams-border);
+        height: var(--beams-calendar-height, 429px);
+        border-right: 1px solid var(--beams-border-subtle);
       }
       .beams-calendar-axis {
-        background: #f8fafc;
+        background: var(--beams-panel);
+        border-right-color: var(--beams-border);
+      }
+      .beams-calendar-day-column:last-child {
+        border-right: 0;
       }
       .beams-calendar-axis span {
         position: absolute;
+        left: 2px;
         right: 4px;
         transform: translateY(-50%);
-        color: #64748b;
-        font-size: 9px;
+        display: flex;
+        flex-direction: column;
+        align-items: flex-end;
+        line-height: 1.05;
+        font-variant-numeric: tabular-nums;
         white-space: nowrap;
       }
-      .beams-calendar-day-column {
-        background:
-          linear-gradient(to right, rgba(216, 222, 232, 0.55) 0, transparent 1px),
-          #fff;
-        overflow: visible;
+      .beams-calendar-axis span b {
+        color: var(--beams-subtext);
+        font-size: 10px;
+        font-weight: 600;
+      }
+      .beams-calendar-axis span i {
+        color: var(--beams-muted);
+        font-size: 9px;
+        font-style: normal;
       }
       .beams-calendar-hour-line {
         position: absolute;
         left: 0;
         right: 0;
         height: 1px;
-        background: #e5e7eb;
+        background: var(--beams-border-subtle);
         pointer-events: none;
       }
       .beams-calendar-cell-layer {
@@ -5515,60 +6730,72 @@
         box-shadow: none;
       }
       .beams-calendar-hit-cell:hover {
-        background: rgba(15, 118, 110, 0.08) !important;
-        box-shadow: inset 0 0 0 1px rgba(15, 118, 110, 0.18);
+        background: var(--beams-accent-soft) !important;
+        opacity: 0.6;
       }
       .beams-calendar-hit-cell.is-selected {
-        background: rgba(15, 118, 110, 0.13) !important;
-        box-shadow: inset 0 0 0 1px rgba(15, 118, 110, 0.26);
-      }
-      .beams-calendar-hit-cell.is-selected:hover {
-        background: rgba(15, 118, 110, 0.16) !important;
-        box-shadow: inset 0 0 0 1px rgba(15, 118, 110, 0.32);
+        background: var(--beams-accent-soft) !important;
+        box-shadow: inset 0 0 0 1px var(--beams-border-strong);
       }
       .beams-time-course {
         position: absolute;
         z-index: 3;
-        border-left: 3px solid #0284c7;
-        border-radius: 6px;
-        padding: 4px 5px;
-        background: rgba(224, 242, 254, 0.86);
-        color: #075985;
-        overflow: visible;
-        box-shadow: 0 1px 4px rgba(15, 23, 42, 0.10);
+        border-left: 2.5px solid #2563eb;
+        border-radius: 4px;
+        padding: 3px 5px;
+        background: var(--beams-cobalt-bg);
+        color: var(--beams-cobalt);
+        overflow: hidden;
         pointer-events: auto;
         cursor: pointer;
-        transition: opacity .12s ease, box-shadow .12s ease, transform .12s ease, filter .12s ease;
+        transition: background-color .12s ease, box-shadow .12s ease, opacity .12s ease;
+      }
+      html[data-beams-theme="light"] .beams-time-course {
+        color: #1e3a8a;
       }
       .beams-time-course-body {
         height: 100%;
-        border-radius: inherit;
+        display: flex;
+        flex-direction: column;
+        gap: 1px;
         overflow: hidden;
       }
       .beams-time-course.is-applied {
-        border-left-color: #059669;
-        background: rgba(220, 252, 231, 0.88);
-        color: #047857;
+        border-left-color: #16a34a;
+        background: var(--beams-sage-bg);
+        color: var(--beams-sage);
+      }
+      html[data-beams-theme="light"] .beams-time-course.is-applied {
+        color: #14532d;
       }
       .beams-time-course.is-staged {
-        border-left-color: #0284c7;
+        border-left-color: #2563eb;
       }
       .beams-time-course.is-staged-overlay {
         z-index: 4;
-        border: 1px solid rgba(2, 132, 199, 0.34);
-        border-left: 3px solid rgba(2, 132, 199, 0.74);
-        background: rgba(224, 242, 254, 0.22);
-        color: #075985;
-        box-shadow: 0 0 0 1px rgba(2, 132, 199, 0.08), 0 1px 4px rgba(15, 23, 42, 0.06);
+        border: 1px dashed var(--beams-cobalt-border);
+        border-left: 2.5px solid #2563eb;
+        background: var(--beams-cobalt-bg);
+        color: var(--beams-cobalt);
       }
       .beams-time-course.is-preview {
         z-index: 7;
-        border: 1px dashed rgba(217, 119, 6, 0.38);
-        border-left: 3px solid rgba(217, 119, 6, 0.62);
-        background: rgba(254, 243, 199, 0.22);
-        color: #92400e;
+        border: 1px dashed var(--beams-warning-border);
+        border-left: 2.5px solid var(--beams-warning);
+        background: var(--beams-warning-bg);
+        color: var(--beams-warning);
         pointer-events: none;
-        box-shadow: 0 0 0 1px rgba(217, 119, 6, 0.04), 0 1px 4px rgba(15, 23, 42, 0.06);
+      }
+      .beams-time-course.is-week-split {
+        box-shadow: inset 0 0 0 1px var(--beams-border);
+      }
+      .beams-time-course.is-real-conflict {
+        box-shadow: inset 0 0 0 1px var(--beams-danger-border);
+      }
+      .beams-time-course.is-pinned-block {
+        outline: 2px solid var(--beams-accent);
+        outline-offset: -1px;
+        z-index: 10;
       }
       .beams-time-group {
         position: absolute;
@@ -5576,7 +6803,6 @@
         right: 0;
         z-index: 3;
         pointer-events: none;
-        overflow: visible;
       }
       .beams-time-group.is-open {
         z-index: 6;
@@ -5585,173 +6811,134 @@
         z-index: 7;
       }
       .beams-time-group:hover .beams-time-course.is-group-member:not(.is-hovered-direct) {
-        opacity: 0.46;
-        filter: saturate(0.82);
-      }
-      .beams-time-group:hover .beams-time-course.is-group-member.is-hovered-direct {
-        opacity: 1;
-        filter: none;
+        opacity: 0.52;
       }
       .beams-time-course:hover,
       .beams-time-course.is-hovered-direct {
-        transform: translateY(-1px);
-        box-shadow: 0 3px 10px rgba(15, 23, 42, 0.14);
-      }
-      .beams-time-course.is-hovered-direct {
         z-index: 9;
+        box-shadow: 0 3px 10px rgba(24, 24, 27, 0.14);
       }
       .beams-time-course.is-compact {
-        padding: 4px;
+        padding: 3px 4px;
       }
-      .beams-time-course.is-compact .beams-calendar-course-top {
-        flex-direction: column;
-        align-items: flex-start;
-        gap: 2px;
-      }
-      .beams-time-course.is-compact strong {
+      .beams-time-course.is-compact .beams-calendar-course-top strong {
+        font-size: 10.5px;
         line-height: 1.2;
       }
-      .beams-time-course.is-compact em {
-        align-self: flex-start;
+      .beams-time-course.is-compact-wrap .beams-calendar-course-top strong {
+        white-space: normal;
+        display: -webkit-box;
+        -webkit-line-clamp: 3;
+        -webkit-box-orient: vertical;
+        overflow: hidden;
+        line-height: 1.22;
       }
-      .beams-time-course-pop {
+      .beams-calendar-compact-sub {
+        font-size: 9.5px !important;
+        letter-spacing: -0.02em;
+        opacity: 0.9;
+      }
+      .beams-timetable-popover {
         position: absolute;
-        top: -4px;
-        left: calc(100% + 8px);
-        z-index: 12;
-        width: 188px;
-        max-width: min(210px, 26vw);
+        z-index: 30;
+        border: 1px solid var(--beams-border-strong);
+        border-radius: 6px;
+        padding: 9px 11px;
+        background: var(--beams-bg);
+        color: var(--beams-text);
+        box-shadow: 0 12px 30px rgba(0, 0, 0, 0.22);
+        pointer-events: none;
+      }
+      .beams-timetable-popover.is-interactive {
+        pointer-events: auto;
+      }
+      .beams-time-course-pop-inner {
         display: grid;
         gap: 3px;
-        border: 1px solid rgba(203, 213, 225, 0.96);
-        border-radius: 9px;
-        padding: 8px 9px;
-        background: rgba(255, 255, 255, 0.98);
-        color: #0f172a;
-        box-shadow: 0 12px 28px rgba(15, 23, 42, 0.18);
-        opacity: 0;
-        transform: translateX(6px) scale(0.985);
-        pointer-events: none;
-        transition: opacity .12s ease, transform .12s ease;
-      }
-      .beams-time-course-pop.is-left {
-        left: auto;
-        right: calc(100% + 8px);
-        transform: translateX(-6px) scale(0.985);
-      }
-      .beams-time-course-pop.is-above {
-        top: auto;
-        bottom: -4px;
-      }
-      .beams-time-course.is-hovered-direct .beams-time-course-pop,
-      .beams-time-course:focus-within .beams-time-course-pop {
-        opacity: 1;
-        transform: translateX(0) scale(1);
-      }
-      .beams-time-course-pop.is-left,
-      .beams-time-course.is-hovered-direct .beams-time-course-pop.is-left,
-      .beams-time-course:focus-within .beams-time-course-pop.is-left {
-        transform-origin: right center;
       }
       .beams-time-course-pop-top {
         display: flex;
         align-items: flex-start;
         gap: 6px;
       }
-      .beams-time-course .beams-time-course-pop-top strong {
+      .beams-time-course-pop-top strong {
         flex: 1;
         min-width: 0;
-        display: block;
-        font-size: 12px;
-        line-height: 1.25;
-        overflow: visible;
-        text-overflow: clip;
-        white-space: normal;
+        font-size: 12.5px;
+        line-height: 1.3;
+        overflow-wrap: anywhere;
       }
       .beams-time-course-pop-top em {
         flex: 0 0 auto;
-        border-radius: 999px;
+        border-radius: 4px;
         padding: 1px 5px;
-        background: #eff6ff;
-        color: #1d4ed8;
-        font-size: 9px;
+        font-size: 10px;
         font-style: normal;
         line-height: 1.35;
+        background: var(--beams-cobalt-bg);
+        color: var(--beams-cobalt);
       }
-      .beams-time-course.is-applied .beams-time-course-pop-top em {
-        background: #dcfce7;
-        color: #047857;
+      .beams-time-course-pop-top em.is-applied {
+        background: var(--beams-sage-bg);
+        color: var(--beams-sage);
       }
-      .beams-time-course.is-staged-overlay .beams-time-course-pop-top em,
-      .beams-time-course.is-staged .beams-time-course-pop-top em {
-        background: #eff6ff;
-        color: #1d4ed8;
-      }
-      .beams-time-course .beams-time-course-pop span {
+      .beams-time-course-pop-inner span {
         display: block;
-        color: #475569;
-        font-size: 10px;
-        line-height: 1.35;
-        white-space: normal;
-        overflow: visible;
-        text-overflow: clip;
+        color: var(--beams-subtext);
+        font-size: 11px;
+        line-height: 1.38;
         overflow-wrap: anywhere;
       }
       .beams-time-course-pop-summary {
-        color: #0f172a !important;
-        font-weight: 600;
+        color: var(--beams-text) !important;
+        font-weight: 500;
+      }
+      .beams-pop-segment {
+        padding-top: 2px;
+        border-top: 1px dashed var(--beams-border);
+      }
+      .beams-pop-actions {
+        margin-top: 6px;
+        padding-top: 6px;
+        border-top: 1px solid var(--beams-border);
+        display: flex;
+        flex-wrap: wrap;
+        gap: 5px;
+      }
+      .beams-pop-actions button {
+        min-height: 24px;
+        padding: 0 7px;
+        font-size: 11px;
+      }
+      .beams-pop-actions button.is-danger-subtle {
+        color: var(--beams-danger) !important;
+        border-color: var(--beams-danger-border) !important;
       }
       .beams-time-overflow {
         position: absolute;
-        top: 4px;
-        right: 4px;
+        top: 2px;
+        right: 2px;
         z-index: 8;
         pointer-events: auto;
       }
       .beams-time-overflow-toggle {
-        min-width: 24px;
-        height: 18px;
-        border: 1px solid rgba(148, 163, 184, 0.48);
-        border-radius: 999px;
+        min-width: 26px;
+        min-height: 24px;
+        border: 1px solid var(--beams-border-strong);
+        border-radius: 4px;
         padding: 0 6px;
-        background: rgba(255, 255, 255, 0.95);
-        color: #334155;
-        font-size: 10px;
+        background: var(--beams-bg);
+        color: var(--beams-text);
+        font-size: 10.5px;
+        font-weight: 600;
         line-height: 1;
-        box-shadow: 0 1px 3px rgba(15, 23, 42, 0.10);
-      }
-      .beams-time-overflow-toggle:hover {
-        background: #fff;
-      }
-      .beams-time-overflow-pop {
-        position: absolute;
-        top: 22px;
-        right: 0;
-        width: 210px;
-        max-width: min(220px, 48vw);
-        display: grid;
-        gap: 6px;
-        border: 1px solid rgba(203, 213, 225, 0.9);
-        border-radius: 8px;
-        padding: 8px;
-        background: rgba(255, 255, 255, 0.98);
-        box-shadow: 0 10px 26px rgba(15, 23, 42, 0.16);
-        opacity: 0;
-        transform: translateY(-4px);
-        pointer-events: none;
-        transition: opacity .12s ease, transform .12s ease;
-      }
-      .beams-time-overflow:hover .beams-time-overflow-pop,
-      .beams-time-overflow.is-open .beams-time-overflow-pop,
-      .beams-time-group.is-open .beams-time-overflow-pop {
-        opacity: 1;
-        transform: translateY(0);
-        pointer-events: auto;
+        box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14);
       }
       .beams-time-overflow-title {
-        color: #475569;
-        font-size: 11px;
-        font-weight: 700;
+        color: var(--beams-subtext);
+        font-size: 11.5px;
+        font-weight: 600;
+        margin-bottom: 6px;
       }
       .beams-time-overflow-list {
         display: grid;
@@ -5761,16 +6948,16 @@
         display: grid;
         gap: 2px;
         width: 100%;
-        border: 1px solid rgba(226, 232, 240, 0.95);
-        border-radius: 7px;
-        padding: 6px 7px;
-        background: #fff;
-        color: #0f172a;
+        border: 1px solid var(--beams-border);
+        border-radius: 6px;
+        padding: 6px 8px;
+        background: var(--beams-bg);
+        color: var(--beams-text);
         text-align: left;
       }
       .beams-time-overflow-entry:hover {
-        border-color: rgba(2, 132, 199, 0.34);
-        background: #f8fbff;
+        border-color: var(--beams-border-strong);
+        background: var(--beams-panel);
       }
       .beams-time-overflow-entry-top {
         display: flex;
@@ -5787,28 +6974,25 @@
       }
       .beams-time-overflow-entry strong {
         flex: 1;
-        font-size: 11px;
+        font-size: 11.5px;
       }
       .beams-time-overflow-summary {
-        color: #0f172a !important;
+        color: var(--beams-text) !important;
         font-weight: 500;
       }
       .beams-time-overflow-entry em {
         flex: 0 0 auto;
-        border-radius: 999px;
+        border-radius: 4px;
         padding: 1px 4px;
-        background: #eff6ff;
-        color: #1d4ed8;
-        font-size: 9px;
+        background: var(--beams-accent-soft);
+        color: var(--beams-subtext);
+        font-size: 10px;
         font-style: normal;
         line-height: 1.35;
       }
       .beams-time-overflow-entry span {
-        color: #64748b;
-        font-size: 10px;
-      }
-      .beams-time-course.has-stack {
-        outline: 1px solid rgba(180, 83, 9, 0.25);
+        color: var(--beams-muted);
+        font-size: 10.5px;
       }
       .beams-calendar-course-top {
         min-width: 0;
@@ -5822,10 +7006,10 @@
       }
       .beams-calendar-course-top em {
         flex: 0 0 auto;
-        border-radius: 999px;
-        padding: 1px 3px;
-        background: rgba(255,255,255,.72);
-        font-size: 9px;
+        border-radius: 3px;
+        padding: 0 3px;
+        background: rgba(255,255,255,.78);
+        font-size: 9.5px;
         font-style: normal;
         line-height: 1.35;
       }
@@ -5837,24 +7021,26 @@
         white-space: nowrap;
       }
       .beams-time-course strong {
-        font-size: 10px;
+        font-size: 11px;
+        font-weight: 600;
+        line-height: 1.25;
       }
       .beams-time-course span {
-        font-size: 9px;
+        font-size: 10px;
         line-height: 1.25;
       }
       .beams-time-course .beams-calendar-course-code,
       .beams-time-course .beams-calendar-weeks {
-        opacity: 0.86;
+        opacity: 0.9;
       }
       .beams-timetable-unscheduled {
         display: grid;
-        gap: 6px;
+        gap: 5px;
         margin: 0 0 6px;
-        border: 1px dashed #cbd5e1;
-        border-radius: 7px;
-        padding: 6px;
-        background: #f8fafc;
+        border: 1px dashed var(--beams-border-strong);
+        border-radius: 6px;
+        padding: 6px 8px;
+        background: var(--beams-panel);
         color: var(--beams-text);
       }
       .beams-unscheduled-title {
@@ -5862,6 +7048,7 @@
         flex-wrap: wrap;
         align-items: baseline;
         gap: 6px;
+        font-size: 12px;
       }
       .beams-unscheduled-title span {
         color: var(--beams-muted);
@@ -5873,16 +7060,16 @@
         gap: 5px;
       }
       .beams-unscheduled-course {
-        border-left: 4px solid #0284c7;
-        border-radius: 6px;
+        border-left: 3px solid #2563eb;
+        border-radius: 4px;
         padding: 5px 7px;
-        background: #e0f2fe;
-        color: #075985;
+        background: var(--beams-cobalt-bg);
+        color: #1e3a8a;
       }
       .beams-unscheduled-course.is-applied {
-        border-left-color: #059669;
-        background: #dcfce7;
-        color: #047857;
+        border-left-color: #16a34a;
+        background: var(--beams-sage-bg);
+        color: #14532d;
       }
       .beams-unscheduled-course-top {
         min-width: 0;
@@ -5893,14 +7080,14 @@
       .beams-unscheduled-course-top strong {
         min-width: 0;
         flex: 1;
-        font-size: 11px;
+        font-size: 11.5px;
         overflow-wrap: anywhere;
       }
       .beams-unscheduled-course-top em {
         flex: 0 0 auto;
-        border-radius: 999px;
-        padding: 1px 4px;
-        background: rgba(255,255,255,.72);
+        border-radius: 4px;
+        padding: 0 4px;
+        background: rgba(255,255,255,.78);
         font-size: 10px;
         font-style: normal;
         line-height: 1.35;
@@ -5919,80 +7106,53 @@
         flex: 1 1 auto;
         display: grid;
         align-content: start;
-        grid-template-columns: repeat(auto-fit, minmax(315px, 1fr));
-        gap: 8px;
+        grid-template-columns: repeat(auto-fit, minmax(330px, 1fr));
+        gap: 10px;
+        padding: 12px 14px 40px;
         overflow: auto;
-        padding-right: 2px;
       }
       .beams-card {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
         border: 1px solid var(--beams-border);
-        border-radius: 8px;
-        padding: 9px;
+        border-radius: 6px;
+        padding: 11px 13px;
         margin-bottom: 0;
-        background: #fff;
+        background: var(--beams-bg);
+        transition: border-color .12s ease;
+      }
+      .beams-card:hover {
+        border-color: var(--beams-border-strong);
       }
       .beams-card.is-favorite {
-        border-color: var(--beams-accent);
-        background: linear-gradient(0deg, var(--beams-accent-soft), var(--beams-accent-soft)), #fff;
+        border-color: var(--beams-border-strong);
+        background: var(--beams-fav-bg);
       }
       .beams-card.is-applied-card {
-        box-shadow: inset 3px 0 0 #059669;
+        box-shadow: inset 3px 0 0 #16a34a;
       }
       .beams-card.is-in-plan {
-        box-shadow: inset 3px 0 0 #0284c7;
+        box-shadow: inset 3px 0 0 #2563eb;
       }
-      .beams-card.has-conflict:not(.is-favorite) {
-        border-color: #f2b8b5;
-      }
-      .beams-card.has-applied-conflict {
-        border-color: #f2b8b5;
-        outline: 1px solid rgba(180, 35, 24, 0.14);
-        outline-offset: -1px;
-        background: linear-gradient(0deg, rgba(254, 242, 242, 0.72), rgba(254, 242, 242, 0.72)), #fff;
-      }
+      .beams-card.has-conflict:not(.is-favorite),
+      .beams-card.has-applied-conflict,
       .beams-card.has-sandbox-conflict {
-        border-color: #f2b8b5;
-      }
-      .beams-card.has-plan-gap {
-        border-color: #f7c948;
-        box-shadow: inset 3px 0 0 #f59e0b;
+        border-color: var(--beams-danger-border);
       }
       .beams-card.is-preview-source {
-        border-color: rgba(217, 119, 6, 0.52);
-        box-shadow: 0 0 0 1px rgba(217, 119, 6, 0.12);
+        border-color: var(--beams-warning);
+        background: var(--beams-preview-bg);
       }
       .beams-card.is-linked-focus {
-        border-color: rgba(29, 78, 216, 0.5);
-        box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.18);
+        border-color: var(--beams-cobalt);
+        box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.22);
       }
       .beams-card-main {
         display: flex;
         align-items: flex-start;
-        gap: 8px;
-      }
-      .beams-credit {
-        width: 44px;
-        flex: 0 0 auto;
-        border: 1px solid #cbd5e1;
-        border-radius: 7px;
-        padding: 2px 4px 3px;
-        background: #f8fafc;
-        color: #334155;
-        text-align: center;
-      }
-      .beams-credit strong,
-      .beams-credit span {
-        display: block;
-        line-height: 1.1;
-      }
-      .beams-credit strong {
-        font-size: 16px;
-        font-weight: 800;
-      }
-      .beams-credit span {
-        margin-top: 1px;
-        color: var(--beams-muted);
-        font-size: 9px;
+        justify-content: space-between;
+        gap: 10px;
       }
       .beams-course {
         min-width: 0;
@@ -6002,165 +7162,157 @@
         display: flex;
         flex-wrap: wrap;
         align-items: baseline;
-        gap: 5px;
+        gap: 6px;
       }
       .beams-course-title strong {
         min-width: 0;
-        font-size: 13px;
+        font-size: 13.5px;
+        font-weight: 600;
+        letter-spacing: -0.01em;
+        color: var(--beams-text);
         overflow-wrap: anywhere;
       }
-      .beams-course-title span,
-      .beams-meta,
-      .beams-schedule,
-      .beams-detail {
+      .beams-course-code {
+        font-size: 11.5px;
+        color: var(--beams-muted);
+      }
+      .beams-meta {
+        margin-top: 2px;
+        font-size: 11.5px;
+        line-height: 1.4;
         color: var(--beams-muted);
       }
       .beams-capacity {
         flex: 0 0 auto;
-        min-width: 100px;
-        border-radius: 7px;
-        padding: 3px 6px;
-        font-size: 11px;
         text-align: right;
-        background: #eef2f7;
-      }
-      .beams-capacity strong,
-      .beams-capacity span {
-        display: block;
-        white-space: nowrap;
+        font-size: 11.5px;
+        line-height: 1.3;
       }
       .beams-capacity strong {
-        font-size: 11px;
-        line-height: 1.25;
+        display: block;
+        font-size: 11.5px;
+        font-weight: 600;
+        white-space: nowrap;
       }
       .beams-capacity span {
+        display: block;
         margin-top: 1px;
-        color: #64748b;
-        font-size: 10px;
+        color: var(--beams-muted);
+        font-size: 10.5px;
+        white-space: nowrap;
       }
-      .beams-capacity.is-open { color: var(--beams-open); background: #dcfce7; }
-      .beams-capacity.is-tight { color: var(--beams-warning); background: #fef3c7; }
-      .beams-capacity.is-full { color: var(--beams-danger); background: #fee2e2; }
-      .beams-tags {
+      .beams-cap-dot {
+        display: inline-block;
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        margin-right: 4px;
+        vertical-align: 1px;
+        background: var(--beams-muted);
+      }
+      .beams-capacity.is-open .beams-cap-dot { background: #16a34a; }
+      .beams-capacity.is-open strong { color: var(--beams-sage); }
+      .beams-capacity.is-tight .beams-cap-dot { background: #d97706; }
+      .beams-capacity.is-tight strong { color: var(--beams-warning); }
+      .beams-capacity.is-full .beams-cap-dot { background: #dc2626; }
+      .beams-capacity.is-full strong { color: var(--beams-danger); }
+      .beams-card-signals {
         display: flex;
         flex-wrap: wrap;
-        gap: 4px;
-        margin: 6px 0;
+        align-items: center;
+        gap: 4px 6px;
       }
-      .beams-tags span {
+      .beams-sig {
         max-width: 100%;
-        border-radius: 999px;
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        border-radius: 4px;
         padding: 1px 6px;
-        background: #eef2f7;
-        color: #475569;
         font-size: 11px;
+        line-height: 1.35;
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
       }
-      .beams-plan-badges {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 4px;
-        margin: 0 0 6px;
+      .beams-sig-mute {
+        border: 0 !important;
+        background: transparent !important;
+        color: inherit !important;
+        opacity: 0.7;
+        padding: 0 2px !important;
+        min-height: 16px;
+        font-size: 12px;
+        line-height: 1;
       }
-      .beams-status-badges {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 4px;
-        margin: 6px 0 0;
+      .beams-sig-mute:hover {
+        opacity: 1;
       }
-      .beams-status-badges + .beams-plan-badges {
-        margin-top: 6px;
+      .beams-sig.is-applied {
+        background: var(--beams-sage-bg);
+        color: var(--beams-sage);
+        font-weight: 500;
       }
-      .beams-plan-badges span {
-        max-width: 100%;
-        border-radius: 999px;
-        padding: 1px 6px;
-        background: #fef3c7;
-        color: #92400e;
-        font-size: 11px;
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
+      .beams-sig.is-staged {
+        background: var(--beams-cobalt-bg);
+        color: var(--beams-cobalt);
+        font-weight: 500;
       }
-      .beams-status-badges span {
-        max-width: 100%;
-        border-radius: 999px;
-        padding: 1px 6px;
-        font-size: 11px;
-        line-height: 1.4;
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
+      .beams-sig.is-time-conflict {
+        background: var(--beams-danger-bg);
+        color: var(--beams-danger);
+        font-weight: 500;
       }
-      .beams-status-badges .is-applied,
-      .beams-status-badges .is-plan-applied {
-        background: #dcfce7;
-        color: #047857;
+      .beams-sig.is-fav-conflict {
+        background: var(--beams-warning-bg);
+        color: var(--beams-warning);
       }
-      .beams-status-badges .is-staged {
-        background: #e0f2fe;
-        color: #0369a1;
+      .beams-sig.is-plan-required {
+        background: var(--beams-warning-bg);
+        color: var(--beams-warning);
+        font-weight: 500;
       }
-      .beams-status-badges .is-time-conflict {
-        background: #fee2e2;
-        color: #b42318;
+      .beams-sig.is-plan-match {
+        background: var(--beams-accent-soft);
+        color: var(--beams-subtext);
       }
       .beams-schedule {
-        display: flex;
-        flex-direction: column;
-        gap: 5px;
+        color: var(--beams-subtext);
+        font-size: 11.5px;
+        line-height: 1.45;
         overflow-wrap: anywhere;
       }
-      .beams-time-chips {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 5px;
-      }
-      .beams-time-chip {
-        max-width: 100%;
-        border: 1px solid #cbd5e1;
-        border-radius: 999px;
-        padding: 1px 6px;
-        background: #f8fafc;
-        color: #334155;
-        font-size: 11px;
-        line-height: 1.4;
+      .beams-sched-line {
+        overflow: hidden;
+        text-overflow: ellipsis;
         white-space: nowrap;
-      }
-      .beams-time-chip.is-more {
-        color: var(--beams-muted);
-        background: #eef2f7;
       }
       .beams-time-empty {
         color: var(--beams-muted);
-        font-size: 11px;
-      }
-      .beams-schedule-more {
-        color: var(--beams-muted);
-      }
-      .beams-schedule-more summary {
-        cursor: pointer;
-        color: var(--beams-accent);
-        width: fit-content;
-      }
-      .beams-schedule-more ul {
-        margin: 4px 0 0;
-        padding-left: 18px;
-      }
-      .beams-schedule-more li + li {
-        margin-top: 2px;
+        font-size: 11.5px;
       }
       .beams-detail {
-        margin-top: 6px;
+        font-size: 11.5px;
+        color: var(--beams-muted);
       }
       .beams-detail summary {
+        min-height: 24px;
+        display: inline-flex;
+        align-items: center;
         cursor: pointer;
-        color: var(--beams-accent);
+        color: var(--beams-subtext);
+        font-weight: 500;
+      }
+      .beams-detail-times {
+        margin: 4px 0 6px;
+        padding-left: 16px;
+        color: var(--beams-subtext);
+      }
+      .beams-detail-times li + li {
+        margin-top: 2px;
       }
       .beams-detail p {
-        margin: 4px 0 0;
+        margin: 3px 0 0;
         overflow-wrap: anywhere;
       }
       .beams-actions {
@@ -6168,18 +7320,22 @@
         flex-wrap: wrap;
         align-items: center;
         gap: 6px;
-        margin-top: 7px;
+        margin-top: auto;
+        padding-top: 8px;
+        border-top: 1px solid var(--beams-border-subtle);
       }
       .beams-actions button {
-        height: 26px;
-        padding: 0 7px;
+        min-height: 28px;
+        padding: 0 9px;
+        font-size: 12px;
       }
       .beams-actions .beams-star {
         margin-left: auto;
-        width: 26px;
-        min-width: 26px;
+        width: 28px;
+        min-width: 28px;
+        min-height: 28px;
         padding: 0;
-        font-size: 16px;
+        font-size: 15px;
         line-height: 1;
       }
       .beams-actions button:disabled {
@@ -6189,42 +7345,53 @@
       .beams-origin-action.is-enroll {
         background: var(--beams-accent) !important;
         border-color: var(--beams-accent) !important;
-        color: #fff !important;
+        color: var(--beams-accent-fg) !important;
+        font-weight: 500;
+      }
+      .beams-origin-action.is-enroll:hover:not(:disabled) {
+        background: var(--beams-accent-hover) !important;
       }
       .beams-origin-action.is-enroll.is-conflict-hint {
-        background: #fff1f2 !important;
-        border-color: #f2b8b5 !important;
-        color: #b42318 !important;
+        background: var(--beams-danger-bg) !important;
+        border-color: var(--beams-danger-border) !important;
+        color: var(--beams-danger) !important;
       }
       .beams-origin-action.is-drop {
-        border-color: #f2b8b5 !important;
+        border-color: var(--beams-danger-border) !important;
         color: var(--beams-danger) !important;
       }
       .beams-origin-action.is-detail,
-      .beams-origin-action.is-teacher {
-        background: #f8fafc !important;
+      .beams-origin-action.is-teacher,
+      .beams-origin-action.is-coursebench {
+        background: var(--beams-panel) !important;
       }
       .beams-plan-toggle.is-active {
-        border-color: #0284c7 !important;
-        color: #0369a1 !important;
-        background: #e0f2fe !important;
-      }
-      .beams-plan-toggle.is-applied {
-        border-color: #86efac !important;
-        color: #047857 !important;
-        background: #dcfce7 !important;
-      }
-      .beams-warning {
-        color: var(--beams-danger);
-        font-size: 12px;
+        border-color: var(--beams-cobalt-border) !important;
+        color: var(--beams-cobalt) !important;
+        background: var(--beams-cobalt-bg) !important;
       }
       .beams-empty,
       .beams-limit {
-        border: 1px dashed var(--beams-border);
-        border-radius: 8px;
-        padding: 12px;
+        margin: 12px 14px;
+        border: 1px dashed var(--beams-border-strong);
+        border-radius: 6px;
+        padding: 14px;
         color: var(--beams-muted);
-        background: #fff;
+        background: var(--beams-bg);
+      }
+      .beams-back-top {
+        position: absolute;
+        right: 18px;
+        bottom: 14px;
+        z-index: 12;
+        min-height: 30px;
+        padding: 0 11px;
+        border: 1px solid var(--beams-border-strong);
+        border-radius: 999px !important;
+        background: var(--beams-backtop-bg) !important;
+        box-shadow: 0 6px 18px rgba(0, 0, 0, 0.18);
+        font-size: 12px;
+        font-weight: 500;
       }
       .beams-toast {
         position: fixed;
@@ -6232,9 +7399,11 @@
         bottom: 24px;
         z-index: 2147483001;
         padding: 9px 12px;
-        border-radius: 7px;
-        background: #111827;
-        color: #fff;
+        border: 1px solid var(--beams-border-strong, #3f3f46);
+        border-radius: 6px;
+        background: #18181b;
+        color: #f4f4f5;
+        font-size: 12.5px;
         opacity: 0;
         transform: translateY(8px);
         transition: opacity 0.18s ease, transform 0.18s ease;
@@ -6243,57 +7412,91 @@
         opacity: 1;
         transform: translateY(0);
       }
-      .beams-confirm-overlay {
-        position: fixed;
-        inset: 0;
-        z-index: 2147483000;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        padding: 18px;
-        background: rgba(15, 23, 42, 0.44);
-      }
-      .beams-confirm-dialog {
-        width: min(520px, 100%);
+      dialog.beams-dialog {
+        --beams-bg: #ffffff;
+        --beams-panel: #fafaf8;
+        --beams-text: #18181b;
+        --beams-muted: #69675f;
+        --beams-border: #e4e3dc;
+        --beams-border-strong: #cbc9bf;
+        --beams-accent: #18181b;
+        --beams-accent-fg: #ffffff;
+        --beams-danger: #b91c1c;
+        --beams-danger-bg: #fef2f2;
+        width: min(520px, calc(100vw - 32px));
         max-height: min(620px, calc(100vh - 36px));
-        overflow: auto;
-        border: 1px solid var(--beams-border, #d8dee8);
+        margin: auto;
+        padding: 0;
+        border: 1px solid var(--beams-border-strong);
         border-radius: 8px;
-        background: #fff;
-        color: var(--beams-text, #172033);
-        box-shadow: 0 24px 70px rgba(15, 23, 42, 0.26);
+        background: var(--beams-bg);
+        color: var(--beams-text);
+        box-shadow: 0 24px 64px rgba(0, 0, 0, 0.34);
         font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+      }
+      dialog.beams-dialog:not([open]) {
+        display: none;
+      }
+      dialog.beams-dialog::backdrop {
+        background: rgba(9, 9, 11, 0.56);
+        backdrop-filter: blur(2px);
+      }
+      dialog.beams-dialog :is(button, input):focus-visible {
+        outline: 2px solid var(--beams-accent);
+        outline-offset: 2px;
       }
       .beams-confirm-head {
         display: flex;
         align-items: center;
         gap: 12px;
-        padding: 13px 14px;
-        border-bottom: 1px solid var(--beams-border, #d8dee8);
-        background: #f7f8fa;
+        padding: 12px 14px;
+        border-bottom: 1px solid var(--beams-border);
+        background: var(--beams-panel);
       }
       .beams-confirm-head strong {
         min-width: 0;
         flex: 1;
-        font-size: 16px;
+        font-size: 15px;
       }
       .beams-confirm-close {
         width: 30px;
         height: 30px;
-        border: 1px solid var(--beams-border, #d8dee8);
+        border: 1px solid var(--beams-border);
         border-radius: 6px;
-        background: #fff;
-        color: var(--beams-text, #172033);
+        background: var(--beams-bg);
+        color: var(--beams-text);
         cursor: pointer;
         font-size: 18px;
         line-height: 1;
       }
       .beams-confirm-body {
         padding: 14px;
+        overflow: auto;
+      }
+      .beams-dialog-field {
+        display: grid;
+        gap: 6px;
+      }
+      .beams-dialog-field span {
+        color: var(--beams-muted);
+        font-size: 12px;
+      }
+      .beams-dialog-input {
+        width: 100%;
+        height: 34px;
+        padding: 0 10px;
+        border: 1px solid var(--beams-border-strong);
+        border-radius: 6px;
+        background: var(--beams-bg);
+        color: var(--beams-text);
+        font: inherit;
       }
       .beams-confirm-summary {
         margin: 0 0 12px;
-        color: var(--beams-muted, #637083);
+        color: var(--beams-muted);
       }
       .beams-confirm-body dl {
         margin: 0;
@@ -6302,11 +7505,11 @@
       }
       .beams-confirm-body dl div {
         display: grid;
-        grid-template-columns: 62px minmax(0, 1fr);
+        grid-template-columns: 56px minmax(0, 1fr);
         gap: 10px;
       }
       .beams-confirm-body dt {
-        color: var(--beams-muted, #637083);
+        color: var(--beams-muted);
       }
       .beams-confirm-body dd {
         margin: 0;
@@ -6316,34 +7519,35 @@
         display: flex;
         justify-content: flex-end;
         gap: 8px;
-        padding: 12px 14px;
-        border-top: 1px solid var(--beams-border, #d8dee8);
-        background: #fff;
+        padding: 11px 14px;
+        border-top: 1px solid var(--beams-border);
+        background: var(--beams-bg);
       }
       .beams-confirm-actions button {
-        min-width: 86px;
-        height: 32px;
-        border: 1px solid var(--beams-border, #d8dee8);
+        min-width: 82px;
+        min-height: 32px;
+        padding: 0 12px;
+        border: 1px solid var(--beams-border-strong);
         border-radius: 6px;
-        background: #fff;
-        color: var(--beams-text, #172033);
+        background: var(--beams-bg);
+        color: var(--beams-text);
         cursor: pointer;
       }
       .beams-confirm-actions .is-primary {
-        border-color: var(--beams-accent, #0f766e);
-        background: var(--beams-accent, #0f766e);
-        color: #fff;
+        border-color: var(--beams-accent);
+        background: var(--beams-accent);
+        color: var(--beams-accent-fg);
       }
       .beams-confirm-actions .is-danger {
-        border-color: var(--beams-danger, #b42318);
-        background: var(--beams-danger, #b42318);
+        border-color: var(--beams-danger);
+        background: var(--beams-danger);
         color: #fff;
       }
       .beams-result-dialog.is-error .beams-confirm-head {
-        background: #fff5f5;
+        background: var(--beams-danger-bg);
       }
       .beams-result-dialog.is-error .beams-confirm-head strong {
-        color: var(--beams-danger, #b42318);
+        color: var(--beams-danger);
       }
       .beams-result-message {
         margin: 0;
@@ -6359,7 +7563,7 @@
       }
       .beams-apply-list span {
         margin-left: 6px;
-        color: var(--beams-muted, #637083);
+        color: var(--beams-muted);
       }
       #better-eams-panel.is-collapsed {
         left: 50%;
@@ -6374,31 +7578,35 @@
       }
       #better-eams-panel.is-collapsed .beams-head {
         padding: 10px;
-        border-radius: 8px;
       }
       #better-eams-panel mark {
         background: #fde68a;
-        color: inherit;
+        color: #18181b;
         padding: 0 1px;
+        border-radius: 2px;
       }
       #better-eams-portal,
       #better-eams-recovery {
         --beams-bg: #ffffff;
-        --beams-text: #172033;
-        --beams-muted: #637083;
-        --beams-border: #d8dee8;
-        --beams-accent: #0f766e;
-        --beams-danger: #b42318;
+        --beams-text: #18181b;
+        --beams-muted: #69675f;
+        --beams-border: #e4e3dc;
+        --beams-accent: #18181b;
+        --beams-accent-fg: #ffffff;
+        --beams-danger: #b91c1c;
+        --beams-warning-bg: #fefce8;
+        --beams-warning-border: #eab308;
+        --beams-warning-fg: #7c2d12;
         box-sizing: border-box;
         position: relative;
         z-index: 2147482000;
         width: min(1080px, calc(100vw - 24px));
         margin: 10px auto;
         border: 1px solid var(--beams-border);
-        border-radius: 8px;
+        border-radius: 6px;
         background: var(--beams-bg);
         color: var(--beams-text);
-        box-shadow: 0 12px 30px rgba(15, 23, 42, 0.12);
+        box-shadow: 0 8px 24px rgba(24, 24, 27, 0.12);
         font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
       }
       #better-eams-portal *,
@@ -6442,7 +7650,7 @@
         border: 1px solid var(--beams-border);
         border-radius: 6px;
         padding: 0 10px;
-        background: #fff;
+        background: var(--beams-bg);
         color: var(--beams-text);
         cursor: pointer;
         font: inherit;
@@ -6450,7 +7658,6 @@
       #better-eams-portal button:hover,
       #better-eams-recovery button:hover {
         border-color: var(--beams-accent);
-        color: var(--beams-accent);
       }
       #better-eams-portal button:disabled,
       #better-eams-recovery button:disabled {
@@ -6461,12 +7668,18 @@
       #better-eams-recovery [data-recovery-action="freshEnter"] {
         border-color: var(--beams-accent);
         background: var(--beams-accent);
-        color: #fff;
+        color: var(--beams-accent-fg);
       }
       #better-eams-recovery {
         padding: 14px;
-        border-color: #f7c948;
-        background: #fffbeb;
+        border-color: var(--beams-warning-border);
+        background: var(--beams-warning-bg);
+      }
+      #better-eams-recovery p {
+        margin: 10px 0 12px;
+        color: var(--beams-warning-fg);
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
       }
       #better-eams-recovery p {
         margin: 10px 0 12px;
@@ -6486,7 +7699,7 @@
       .better-eams-legacy-hidden.better-eams-locate-reveal {
         display: block !important;
         margin: 10px 0 !important;
-        outline: 2px solid rgba(15, 118, 110, 0.28);
+        outline: 2px solid rgba(24, 24, 27, 0.25);
         outline-offset: 2px;
       }
       .better-eams-active th {
@@ -6500,7 +7713,7 @@
         overflow-wrap: anywhere;
       }
       tr.better-eams-match {
-        outline: 2px solid rgba(15, 118, 110, 0.35);
+        outline: 2px solid rgba(24, 24, 27, 0.3);
         outline-offset: -2px;
       }
       tr.better-eams-dim {
@@ -6531,6 +7744,10 @@
           flex-direction: column;
           overflow: visible;
         }
+        .beams-left-pane {
+          border-right: 0;
+          border-bottom: 1px solid var(--beams-border);
+        }
         .beams-left-pane,
         .beams-right-pane,
         .beams-timetable,
@@ -6540,25 +7757,32 @@
         .beams-list {
           flex: none;
         }
+        .beams-controls {
+          grid-template-columns: repeat(2, minmax(120px, 1fr));
+        }
+        .beams-page-meta {
+          margin-left: 0;
+        }
       }
       @media (max-width: 640px) {
         #better-eams-panel {
           left: 0;
-          width: calc(100vw - 16px);
+          width: 100vw;
           height: auto;
-          margin: 8px auto;
+          margin: 0;
           overflow: visible;
         }
         #better-eams-panel.is-collapsed {
           left: 0;
-          width: calc(100vw - 16px);
-          margin: 8px auto;
+          width: 100vw;
+          margin: 0;
         }
         .beams-controls {
           grid-template-columns: 1fr;
         }
         .beams-list {
           grid-template-columns: 1fr;
+          padding: 10px 10px 36px;
         }
       }
     `;
