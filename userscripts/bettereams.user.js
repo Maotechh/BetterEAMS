@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BetterEAMS
 // @namespace    https://github.com/henryli/bettereams
-// @version      0.10.0
+// @version      0.10.1
 // @description  Improve ShanghaiTech EAMS course search, filtering, layout, favorites, and schedule conflict checks.
 // @author       BetterEAMS
 // @homepageURL  https://github.com/Maotechh/BetterEAMS
@@ -21,7 +21,7 @@
   "use strict";
 
   const APP_ID = "better-eams";
-  const APP_VERSION = "0.10.0";
+  const APP_VERSION = "0.10.1";
   const STORAGE_KEY = `${APP_ID}:state:v1`;
   const FAVORITES_KEY = `${APP_ID}:favorites:v1`;
   const PLANS_KEY = `${APP_ID}:plans:v1`;
@@ -118,6 +118,7 @@
     showStagedOnTimetable: false,
     showEmptyWeekends: false,
     ignoredPlanGroups: [],
+    privacyMode: false,
     theme: "light",
     filtersOpen: false,
     sort: "relevance",
@@ -1807,6 +1808,12 @@
       if (action === "cycleTheme") {
         cycleTheme();
       }
+      if (action === "togglePrivacy") {
+        state.privacyMode = !state.privacyMode;
+        saveState();
+        renderPageMeta(panel?.querySelector('[data-role="pageMeta"]'));
+        toast(state.privacyMode ? "已开启隐私脱敏，姓名与学号已隐藏" : "已显示个人学籍信息");
+      }
       if (action === "refresh") {
         curriculumPlanLoaded = false;
         curriculumPlanError = "";
@@ -2268,7 +2275,11 @@
 
     const parts = [];
     if (studentBrief) {
-      parts.push(`<span class="beams-meta-student" title="${escapeHtml(studentTooltip)}">${escapeHtml(studentBrief)}</span>`);
+      if (state.privacyMode) {
+        parts.push(`<button type="button" class="beams-meta-student is-masked" data-action="togglePrivacy" title="点击恢复显示个人学籍信息" aria-pressed="true">隐私保护 · 学籍信息已隐藏</button>`);
+      } else {
+        parts.push(`<button type="button" class="beams-meta-student" data-action="togglePrivacy" title="${escapeHtml(`${studentTooltip}（点击可隐藏，方便截图）`)}" aria-pressed="false">${escapeHtml(studentBrief)}</button>`);
+      }
     }
 
     if (pageMeta.credit) {
@@ -5380,6 +5391,7 @@
       showStagedOnTimetable: state.showStagedOnTimetable,
       showEmptyWeekends: state.showEmptyWeekends,
       ignoredPlanGroups: state.ignoredPlanGroups,
+      privacyMode: state.privacyMode,
       theme: state.theme,
       filtersOpen: state.filtersOpen
     });
@@ -5996,8 +6008,22 @@
         font-size: 12px;
       }
       .beams-meta-student {
-        color: var(--beams-muted);
+        min-height: 28px;
+        padding: 0 8px !important;
+        border: 1px solid transparent !important;
+        background: transparent !important;
+        color: var(--beams-muted) !important;
+        font-size: 12px;
         white-space: nowrap;
+      }
+      .beams-meta-student:hover {
+        border-color: var(--beams-border) !important;
+        background: var(--beams-panel) !important;
+        color: var(--beams-subtext) !important;
+      }
+      .beams-meta-student.is-masked {
+        border-color: var(--beams-border) !important;
+        background: var(--beams-panel) !important;
       }
       .beams-meta-credit {
         display: inline-flex;
