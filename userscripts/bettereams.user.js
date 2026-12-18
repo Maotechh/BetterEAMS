@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         BetterEAMS
 // @namespace    https://github.com/henryli/bettereams
-// @version      0.10.1
-// @description  Improve ShanghaiTech EAMS course search, filtering, layout, favorites, and schedule conflict checks.
+// @version      0.11.0
+// @description  Improve ShanghaiTech EAMS course search, filtering, layout, favorites, schedule conflict checks, and CourseBench ratings.
 // @author       BetterEAMS
 // @homepageURL  https://github.com/Maotechh/BetterEAMS
 // @supportURL   https://github.com/Maotechh/BetterEAMS/issues
@@ -15,17 +15,26 @@
 // @run-at       document-start
 // @noframes
 // @grant        unsafeWindow
+// @grant        GM_xmlhttpRequest
+// @connect      coursebench.org
 // ==/UserScript==
 
 (function () {
   "use strict";
 
   const APP_ID = "better-eams";
-  const APP_VERSION = "0.10.1";
+  const APP_VERSION = "0.11.0";
   const STORAGE_KEY = `${APP_ID}:state:v1`;
   const FAVORITES_KEY = `${APP_ID}:favorites:v1`;
   const PLANS_KEY = `${APP_ID}:plans:v1`;
   const API_TEMPLATES_KEY = `${APP_ID}:api-templates:v1`;
+  const COURSEBENCH_CACHE_KEY = `${APP_ID}:coursebench:v1`;
+  const COURSEBENCH_API_URL = "https://coursebench.org/v1/course/all";
+  const COURSEBENCH_ORIGIN = "https://coursebench.org";
+  const COURSEBENCH_CACHE_TTL = 6 * 60 * 60 * 1000;
+  const COURSEBENCH_RETRY_DELAY = 5 * 60 * 1000;
+  const COURSEBENCH_ENOUGH_DATA_THRESHOLD = 3;
+  const COURSEBENCH_SCORE_LABELS = ["课程质量", "作业用时", "考核难度", "给分情况"];
   const PLAN_COMPLETION_PATH = "/eams/myPlanCompl.action";
   const PREFERRED_EAMS_LOCALE = "zh_CN";
   const LESSON_ARRAY_NAMES = ["lessonJSONs", "takedLessonsStr", "otherTakedLessonsStr"];
@@ -112,6 +121,7 @@
     gradeRecord: "",
     status: "all",
     availability: "all",
+    coursebench: "all",
     onlyFavorites: false,
     hideConflict: false,
     onlyPlanGaps: false,
@@ -133,6 +143,13 @@
   let favorites = new Set(readJson(FAVORITES_KEY, []));
   let planStore = normalizePlanStore(readJson(PLANS_KEY, null));
   let apiTemplates = readJson(API_TEMPLATES_KEY, []);
+  const cachedCourseBench = readJson(COURSEBENCH_CACHE_KEY, {});
+  let courseBenchCatalog = buildCourseBenchCatalog(cachedCourseBench?.courses);
+  let courseBenchFetchedAt = toNumber(cachedCourseBench?.fetchedAt);
+  let courseBenchLastAttemptAt = 0;
+  let courseBenchLoading = false;
+  let courseBenchLoaded = courseBenchCatalog.size > 0;
+  let courseBenchError = "";
   let lessonCatalog = new Map();
   let lessons = [];
   let studentCourseCategories = emptyStudentCourseCategories();
@@ -488,12 +505,14 @@
     lessons = mergeIntoCatalog(found.map(normalizeLesson));
     rowIndex = indexRows(lessons);
     attachCurriculumPlanMarks();
+    attachCourseBenchRatings();
     lastSignature = pageSignature();
     hideLegacyCourseLists();
     updateFilterOptions();
     render();
     updateDebugState();
     ensureCurriculumPlanLoaded();
+    ensureCourseBenchLoaded();
   }
 
   function emptyElectionState() {
@@ -1238,6 +1257,165 @@
     return score;
   }
 
+  function buildCourseBenchCatalog(courses) {
+    const byCode = new Map();
+    const byName = new Map();
+    if (Array.isArray(courses)) {
+      for (const raw of courses) {
+        const course = normalizeCourseBenchCourse(raw);
+        if (!course) continue;
+        const prevCode = byCode.get(course.code);
+        if (!prevCode || course.commentCount > prevCode.commentCount) byCode.set(course.code, course);
+        const nameKey = normalizeCourseBenchName(course.name);
+        if (nameKey) {
+          const prevName = byName.get(nameKey);
+          if (!prevName || course.commentCount > prevName.commentCount) byName.set(nameKey, course);
+        }
+      }
+    }
+    return { byCode, byName, size: byCode.size };
+  }
+
+  function normalizeCourseBenchName(value) {
+    return cleanText(value)
+      .toLowerCase()
+      .replace(/[\s()（）《》\-—:：·,，.。!！?？]+/g, "");
+  }
+
+  function normalizeCourseBenchCourse(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const id = toNumber(raw.id);
+    const code = normalizeCourseCode(raw.code);
+    const sourceScores = Array.isArray(raw.score) ? raw.score : raw.scores;
+    if (!id || !code || !Array.isArray(sourceScores) || sourceScores.length < 4) return null;
+    const scores = sourceScores.slice(0, 4).map((value) => {
+      const score = Number(value);
+      return Number.isFinite(score) ? Math.min(5, Math.max(0, score)) : 0;
+    });
+    const average = scores.reduce((sum, value) => sum + value, 0) / scores.length;
+    return {
+      id,
+      code,
+      rawCode: asText(raw.code) || code,
+      name: asText(raw.name),
+      scores,
+      average,
+      gradingScore: scores[3],
+      commentCount: Math.max(0, toNumber(raw.comment_num ?? raw.commentCount))
+    };
+  }
+
+  function attachCourseBenchRatings() {
+    for (const item of lessons) {
+      const itemCodes = uniqueValues([item.code, item.no, item.raw?.code, item.raw?.courseCode]
+        .map(normalizeCourseCode)
+        .filter(Boolean));
+      let rating = null;
+      let matchedByName = false;
+      for (const code of itemCodes) {
+        const hit = courseBenchCatalog.byCode?.get(code);
+        if (hit) {
+          rating = hit;
+          break;
+        }
+      }
+      if (!rating && item.name) {
+        const nameKey = normalizeCourseBenchName(item.name);
+        const hit = nameKey ? courseBenchCatalog.byName?.get(nameKey) : null;
+        if (hit) {
+          rating = hit;
+          matchedByName = true;
+        }
+      }
+      item.courseBenchRating = rating ? { ...rating, matchedByName } : null;
+    }
+  }
+
+  async function ensureCourseBenchLoaded(force = false) {
+    const now = Date.now();
+    const cacheFresh = courseBenchCatalog.size > 0 && now - courseBenchFetchedAt < COURSEBENCH_CACHE_TTL;
+    const retryCoolingDown = courseBenchError && now - courseBenchLastAttemptAt < COURSEBENCH_RETRY_DELAY;
+    if (courseBenchLoading || (!force && (cacheFresh || retryCoolingDown))) return;
+
+    const gmReq = typeof GM_xmlhttpRequest === "function" ?
+      GM_xmlhttpRequest :
+      typeof GM === "object" && typeof GM?.xmlHttpRequest === "function" ? GM.xmlHttpRequest.bind(GM) : null;
+    if (!gmReq && /eams\.shanghaitech\.edu\.cn/i.test(location.hostname)) {
+      return;
+    }
+
+    courseBenchLastAttemptAt = now;
+    courseBenchLoading = true;
+    courseBenchError = "";
+    try {
+      const courses = await requestCourseBenchCourses(gmReq);
+      const catalog = buildCourseBenchCatalog(courses);
+      if (!catalog.size) throw new Error("CourseBench 没有返回课程数据");
+
+      courseBenchCatalog = catalog;
+      courseBenchFetchedAt = Date.now();
+      courseBenchLoaded = true;
+      writeJson(COURSEBENCH_CACHE_KEY, {
+        fetchedAt: courseBenchFetchedAt,
+        courses: [...catalog.byCode.values()].map((c) => ({
+          id: c.id,
+          code: c.rawCode || c.code,
+          name: c.name,
+          scores: c.scores,
+          commentCount: c.commentCount
+        }))
+      });
+    } catch (error) {
+      courseBenchError = error?.message || "读取失败";
+      console.warn("[BetterEAMS] Failed to read CourseBench ratings.", error);
+    } finally {
+      courseBenchLoading = false;
+      attachCourseBenchRatings();
+      render();
+      updateDebugState();
+    }
+  }
+
+  function requestCourseBenchCourses(gmReq) {
+    if (gmReq) {
+      return new Promise((resolve, reject) => {
+        gmReq({
+          method: "GET",
+          url: COURSEBENCH_API_URL,
+          headers: { "Accept": "application/json" },
+          anonymous: true,
+          timeout: 15000,
+          onload: (response) => {
+            if (response.status < 200 || response.status >= 300) {
+              reject(new Error(`CourseBench HTTP ${response.status}`));
+              return;
+            }
+            try {
+              const payload = JSON.parse(response.responseText || "{}");
+              if (payload.error || !Array.isArray(payload.data)) throw new Error("CourseBench 响应格式异常");
+              resolve(payload.data);
+            } catch (error) {
+              reject(error);
+            }
+          },
+          onerror: () => reject(new Error("无法连接 CourseBench")),
+          ontimeout: () => reject(new Error("CourseBench 请求超时"))
+        });
+      });
+    }
+
+    return fetch(COURSEBENCH_API_URL, {
+      method: "GET",
+      credentials: "omit",
+      headers: { "Accept": "application/json" }
+    }).then(async (response) => {
+      if (!response.ok) throw new Error(`CourseBench HTTP ${response.status}`);
+      const payload = await response.json();
+      if (payload.error || !Array.isArray(payload.data)) throw new Error("CourseBench 响应格式异常");
+      return payload.data;
+    });
+  }
+
   async function ensureCurriculumPlanLoaded(force = false) {
     if (isPlanCompletionPage()) return;
     if (curriculumPlanLoading || (curriculumPlanLoaded && !force)) return;
@@ -1629,6 +1807,8 @@
                 <span>排序</span>
                 <select data-control="sort" aria-label="排序方式">
                   <option value="relevance">相关度</option>
+                  <option value="cbScore">评课分高</option>
+                  <option value="cbGrading">给分优先</option>
                   <option value="available">余量多</option>
                   <option value="name">课程名</option>
                   <option value="credit">学分</option>
@@ -1670,6 +1850,15 @@
                     <option value="available">有余量</option>
                     <option value="full">已满/超员</option>
                     <option value="unknown">未知</option>
+                  </select>
+                </label>
+                <label class="beams-field">
+                  <span>CourseBench</span>
+                  <select data-control="coursebench">
+                    <option value="all">全部</option>
+                    <option value="rated">已有评价</option>
+                    <option value="high">高分 (&ge;4.0)</option>
+                    <option value="goodGrading">给分好 (&ge;4.0)</option>
                   </select>
                 </label>
               </div>
@@ -1818,6 +2007,7 @@
         curriculumPlanLoaded = false;
         curriculumPlanError = "";
         refreshLessons();
+        ensureCourseBenchLoaded(true);
       }
       if (action === "pickSlot") {
         pinnedTimetableBlockKey = "";
@@ -1912,12 +2102,16 @@
   function openCourseBenchForLesson(id) {
     const item = lessonById(id);
     if (!item) return;
+    if (item.courseBenchRating?.id) {
+      window.open(`${COURSEBENCH_ORIGIN}/course/${item.courseBenchRating.id}`, "_blank", "noopener,noreferrer");
+      return;
+    }
     const rawCode = asText(item.code || item.no || "").replace(/\.\d+$/, "");
     const searchTerm = rawCode || asText(item.name);
     if (searchTerm && navigator.clipboard?.writeText) {
       navigator.clipboard.writeText(searchTerm).catch(() => {});
     }
-    window.open("https://coursebench.org/", "_blank", "noopener,noreferrer");
+    window.open(COURSEBENCH_ORIGIN, "_blank", "noopener,noreferrer");
     toast(searchTerm ? `已复制「${searchTerm}」并打开 CourseBench，可直接粘贴搜索` : "已打开 CourseBench 评课平台");
   }
 
@@ -1925,7 +2119,7 @@
     if (key === "slot") {
       state.day = "";
       state.period = "";
-    } else if (key === "status" || key === "availability") {
+    } else if (key === "status" || key === "availability" || key === "coursebench") {
       state[key] = "all";
     } else if (key === "onlyFavorites" || key === "hideConflict" || key === "onlyPlanGaps") {
       state[key] = false;
@@ -2150,6 +2344,7 @@
     if (state.gradeRecord) chips.push({ key: "gradeRecord", label: state.gradeRecord });
     if (state.status !== "all") chips.push({ key: "status", label: `状态: ${selectedOptionLabel("status")}` });
     if (state.availability !== "all") chips.push({ key: "availability", label: `余量: ${selectedOptionLabel("availability")}` });
+    if (state.coursebench && state.coursebench !== "all") chips.push({ key: "coursebench", label: `评课: ${selectedOptionLabel("coursebench")}` });
     if (state.onlyFavorites) chips.push({ key: "onlyFavorites", label: "只看收藏" });
     if (state.hideConflict) chips.push({ key: "hideConflict", label: "隐藏冲突" });
     if (state.onlyPlanGaps) chips.push({ key: "onlyPlanGaps", label: "方案缺口" });
@@ -2188,8 +2383,8 @@
   function syncWorkspaceToolStates() {
     if (!panel) return;
     const chips = activeFilterChips();
-    const drawerKeys = ["type", "dept", "credit", "day", "period", "gradeRecord", "status", "availability"];
-    const drawerActiveCount = drawerKeys.filter((k) => (k === "status" || k === "availability" ? state[k] !== "all" : Boolean(state[k]))).length;
+    const drawerKeys = ["type", "dept", "credit", "day", "period", "gradeRecord", "status", "availability", "coursebench"];
+    const drawerActiveCount = drawerKeys.filter((k) => (k === "status" || k === "availability" || k === "coursebench" ? state[k] && state[k] !== "all" : Boolean(state[k]))).length;
 
     const toggleBtn = panel.querySelector('[data-action="toggleFilters"]');
     const drawerEl = panel.querySelector('[data-role="filterDrawer"]');
@@ -3450,6 +3645,9 @@
       if (state.availability === "available" && !(item.available !== null && item.available > 0)) continue;
       if (state.availability === "full" && !(item.available !== null && item.available <= 0)) continue;
       if (state.availability === "unknown" && item.available !== null) continue;
+      if (state.coursebench === "rated" && !(item.courseBenchRating && item.courseBenchRating.commentCount > 0)) continue;
+      if (state.coursebench === "high" && !(item.courseBenchRating && item.courseBenchRating.commentCount > 0 && item.courseBenchRating.average >= 4)) continue;
+      if (state.coursebench === "goodGrading" && !(item.courseBenchRating && item.courseBenchRating.commentCount > 0 && item.courseBenchRating.gradingScore >= 4)) continue;
       if (state.hideConflict && hasVisibleConflict(item)) continue;
       if (state.onlyPlanGaps && !hasCurriculumPlanGap(item)) continue;
       if (courseNoToken && !lessonNoContainsQuery(item, courseNoToken)) continue;
@@ -3469,8 +3667,33 @@
     if (state.sort === "name") return a.name.localeCompare(b.name, "zh-Hans-CN") || a.no.localeCompare(b.no);
     if (state.sort === "credit") return b.credits - a.credits || a.name.localeCompare(b.name, "zh-Hans-CN");
     if (state.sort === "available") return availabilityRank(b) - availabilityRank(a) || a.name.localeCompare(b.name, "zh-Hans-CN");
+    if (state.sort === "cbScore") return compareCourseBenchLessons(a, b, "average");
+    if (state.sort === "cbGrading") return compareCourseBenchLessons(a, b, "gradingScore");
     if (hasQuery) return (b.__score || 0) - (a.__score || 0) || comparePlanGapLessons(a, b) || a.name.localeCompare(b.name, "zh-Hans-CN");
     return comparePlanGapLessons(a, b) || b.__score - a.__score || a.name.localeCompare(b.name, "zh-Hans-CN");
+  }
+
+  function courseBenchSortRank(item, metric) {
+    const rating = item.courseBenchRating;
+    if (!rating || rating.commentCount <= 0) return { tier: 0, primary: -1, secondary: -1, count: 0 };
+    const tier = rating.commentCount >= COURSEBENCH_ENOUGH_DATA_THRESHOLD ? 2 : 1;
+    const primary = metric === "gradingScore" ? rating.gradingScore : rating.average;
+    const secondary = metric === "gradingScore" ? rating.average : rating.gradingScore;
+    return { tier, primary, secondary, count: rating.commentCount };
+  }
+
+  function compareCourseBenchLessons(a, b, metric) {
+    const ra = courseBenchSortRank(a, metric);
+    const rb = courseBenchSortRank(b, metric);
+    return (
+      rb.tier - ra.tier ||
+      rb.primary - ra.primary ||
+      rb.secondary - ra.secondary ||
+      rb.count - ra.count ||
+      comparePlanGapLessons(a, b) ||
+      a.name.localeCompare(b.name, "zh-Hans-CN") ||
+      a.no.localeCompare(b.no)
+    );
   }
 
   function comparePlanGapLessons(a, b) {
@@ -3525,7 +3748,20 @@
     ].filter(Boolean);
     const signalsHtml = cardSignalsHtml(item, inPlan, appliedConflicts, conflict, sandboxConflict);
     const sched = buildCardScheduleView(item);
-    const hasExtraDetails = Boolean(sched.extraLines.length || item.preRequirement || item.remark || item.similarcourses || item.teachClassName);
+    const cbInlineHtml = courseBenchInlineHtml(item);
+    const cbDetailHtml = courseBenchDetailLine(item);
+    const hasCourseNotes = Boolean(item.preRequirement || item.remark || item.similarcourses || item.teachClassName);
+    const hasExtraDetails = Boolean(sched.extraLines.length || cbDetailHtml || hasCourseNotes);
+    const summaryLabel = sched.extraLines.length
+      ? `其余 ${sched.extraLines.length} 段安排与课程详情`
+      : hasCourseNotes
+        ? (cbDetailHtml ? "选课要求与评课详情" : "选课要求与备注")
+        : "CourseBench 四维评分";
+    const cbButtonTitle = item.courseBenchRating?.id
+      ? item.courseBenchRating.commentCount > 0
+        ? `直达 CourseBench 评价页（${item.courseBenchRating.rawCode || item.courseBenchRating.code} · ${item.courseBenchRating.commentCount} 条评价）`
+        : `直达 CourseBench 课程页（${item.courseBenchRating.rawCode || item.courseBenchRating.code} · 暂无评价）`
+      : "复制课程代码并打开 CourseBench 查评课";
 
     return `
       <article class="beams-card ${isFavorite ? "is-favorite" : ""} ${applied ? "is-applied-card" : ""} ${inPlan && !applied ? "is-in-plan" : ""} ${conflict ? "has-conflict" : ""} ${appliedConflicts.length ? "has-applied-conflict" : ""} ${sandboxConflict ? "has-sandbox-conflict" : ""} ${planGap ? "has-plan-gap" : ""}" data-lesson-id="${escapeHtml(item.id)}">
@@ -3537,14 +3773,18 @@
             </div>
             <div class="beams-meta">${escapeHtml(metaTags.join(" · "))}</div>
           </div>
-          ${capacityHtml(item)}
+          <div class="beams-card-right">
+            ${capacityHtml(item)}
+            ${cbInlineHtml}
+          </div>
         </div>
         ${signalsHtml}
         ${sched.html}
         ${hasExtraDetails ? `
           <details class="beams-detail">
-            <summary>${sched.extraLines.length ? `其余 ${sched.extraLines.length} 段安排与选课备注` : "选课要求与备注"}</summary>
+            <summary>${escapeHtml(summaryLabel)}</summary>
             ${sched.extraLines.length ? `<ul class="beams-detail-times">${sched.extraLines.map((line) => `<li>${escapeHtml(line)}</li>`).join("")}</ul>` : ""}
+            ${cbDetailHtml}
             ${detailLine("面向", item.teachClassName)}
             ${detailLine("先修", item.preRequirement)}
             ${detailLine("备注", item.remark)}
@@ -3553,12 +3793,46 @@
         ` : ""}
         <div class="beams-actions">
           ${actionsHtml}
-          <button type="button" class="beams-origin-action is-coursebench" data-action="openCourseBench" title="复制课程代码并打开 CourseBench 查评课">评课 ↗</button>
+          <button type="button" class="beams-origin-action is-coursebench" data-action="openCourseBench" title="${escapeHtml(cbButtonTitle)}">评课 ↗</button>
           ${applied ? "" : `<button type="button" class="beams-plan-toggle ${inPlan ? "is-active" : ""}" data-action="planToggle" title="${inPlan ? "从当前方案暂存移除" : "加入当前方案暂存"}">${inPlan ? "已暂存" : "加暂存"}</button>`}
           <button type="button" class="beams-star" data-action="favorite" title="${isFavorite ? "取消收藏" : "收藏"}" aria-label="${isFavorite ? "取消收藏" : "收藏"}">${isFavorite ? "★" : "☆"}</button>
         </div>
       </article>
     `;
+  }
+
+  function courseBenchScoreToneClass(rating) {
+    if (!rating || rating.commentCount <= 0) return "";
+    if (rating.commentCount < COURSEBENCH_ENOUGH_DATA_THRESHOLD) return "is-insufficient";
+    if (rating.average >= 4.2) return "is-excellent";
+    if (rating.average >= 3.5) return "is-good";
+    if (rating.average >= 2.8) return "is-mixed";
+    return "is-low";
+  }
+
+  function courseBenchBreakdownText(rating) {
+    return COURSEBENCH_SCORE_LABELS
+      .map((label, idx) => `${label} ${rating.scores[idx].toFixed(1)}`)
+      .join(" · ");
+  }
+
+  function courseBenchInlineHtml(item) {
+    const rating = item.courseBenchRating;
+    if (!rating || rating.commentCount <= 0) return "";
+    const avgText = rating.average.toFixed(1);
+    const toneClass = courseBenchScoreToneClass(rating);
+    const suffix = rating.matchedByName ? `（按课程名匹配自 ${rating.rawCode || rating.code}）` : "";
+    const lowSampleNote = rating.commentCount < COURSEBENCH_ENOUGH_DATA_THRESHOLD ? " · 评价数较少仅供参考" : "";
+    const titleText = `CourseBench 综合 ${rating.average.toFixed(2)}（${rating.commentCount} 条评价）· ${courseBenchBreakdownText(rating)}${lowSampleNote}${suffix}`;
+    return `<a class="beams-cb-link beams-mono ${toneClass}" href="${escapeHtml(`${COURSEBENCH_ORIGIN}/course/${rating.id}`)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(titleText)}">★ ${escapeHtml(avgText)} · ${escapeHtml(rating.commentCount)}评</a>`;
+  }
+
+  function courseBenchDetailLine(item) {
+    const rating = item.courseBenchRating;
+    if (!rating || rating.commentCount <= 0) return "";
+    const matchNote = rating.matchedByName ? `（按课程名匹配 ${rating.rawCode || rating.code}）` : "";
+    const sampleNote = rating.commentCount < COURSEBENCH_ENOUGH_DATA_THRESHOLD ? "，样本较少" : "";
+    return `<p class="beams-detail-cb"><b>CourseBench：</b>综合 <span class="beams-mono">${escapeHtml(rating.average.toFixed(2))}</span>（${escapeHtml(rating.commentCount)} 条评价${escapeHtml(sampleNote)}）· 质量 <span class="beams-mono">${escapeHtml(rating.scores[0].toFixed(1))}</span> · 用时 <span class="beams-mono">${escapeHtml(rating.scores[1].toFixed(1))}</span> · 难度 <span class="beams-mono">${escapeHtml(rating.scores[2].toFixed(1))}</span> · 给分 <span class="beams-mono">${escapeHtml(rating.scores[3].toFixed(1))}</span>${escapeHtml(matchNote)}</p>`;
   }
 
   function detailLine(label, value) {
@@ -5551,7 +5825,7 @@
     const visible = new Set(filtered.map((item) => item.id));
     for (const [id, row] of rowIndex) {
       row.classList.toggle("better-eams-match", visible.has(id));
-      if (state.query || state.type || state.dept || state.credit || state.day || state.period || state.gradeRecord || state.status !== "all" || state.availability !== "all" || state.onlyFavorites || state.hideConflict) {
+      if (state.query || state.type || state.dept || state.credit || state.day || state.period || state.gradeRecord || state.status !== "all" || state.availability !== "all" || state.coursebench !== "all" || state.onlyFavorites || state.hideConflict || state.onlyPlanGaps) {
         row.classList.toggle("better-eams-dim", !visible.has(id));
       } else {
         row.classList.remove("better-eams-dim");
@@ -5721,6 +5995,11 @@
       planLoading: curriculumPlanLoading,
       planLoaded: curriculumPlanLoaded,
       planError: curriculumPlanError,
+      courseBenchLoaded,
+      courseBenchCatalogCount: courseBenchCatalog.size,
+      courseBenchMatchedLessonCount: lessons.filter((item) => Boolean(item.courseBenchRating)).length,
+      courseBenchRatedLessonCount: lessons.filter((item) => Boolean(item.courseBenchRating?.commentCount > 0)).length,
+      courseBenchError,
       summary: panel?.querySelector('[data-role="summary"]')?.textContent.trim() || "",
       courseTableVisible: isVisible(courseTable),
       courseTableHiddenClass: Boolean(courseTable?.classList.contains("better-eams-legacy-hidden")),
@@ -5748,6 +6027,10 @@
     panel.dataset.planActionableGapCount = String(state.planActionableGapCount);
     panel.dataset.planLoading = String(state.planLoading);
     panel.dataset.planLoaded = String(state.planLoaded);
+    panel.dataset.courseBenchLoaded = String(state.courseBenchLoaded);
+    panel.dataset.courseBenchCatalogCount = String(state.courseBenchCatalogCount);
+    panel.dataset.courseBenchMatchedLessonCount = String(state.courseBenchMatchedLessonCount);
+    panel.dataset.courseBenchRatedLessonCount = String(state.courseBenchRatedLessonCount);
     panel.dataset.courseTableVisible = String(state.courseTableVisible);
     panel.dataset.electDescriptionVisible = String(state.electDescriptionVisible);
     panel.dataset.electableHidden = String(state.electableHidden);
@@ -6254,7 +6537,7 @@
       }
       .beams-controls {
         display: grid;
-        grid-template-columns: repeat(4, minmax(105px, 1fr));
+        grid-template-columns: repeat(3, minmax(115px, 1fr));
         gap: 8px;
       }
       .beams-field {
@@ -7208,11 +7491,40 @@
         line-height: 1.4;
         color: var(--beams-muted);
       }
+      .beams-card-right {
+        flex: 0 0 auto;
+        display: flex;
+        flex-direction: column;
+        align-items: flex-end;
+        gap: 3px;
+      }
       .beams-capacity {
         flex: 0 0 auto;
         text-align: right;
         font-size: 11.5px;
         line-height: 1.3;
+      }
+      .beams-cb-link {
+        display: inline-flex;
+        align-items: center;
+        font-size: 11px;
+        line-height: 1.25;
+        font-weight: 500;
+        color: var(--beams-muted);
+        text-decoration: none;
+        white-space: nowrap;
+      }
+      .beams-cb-link:hover {
+        text-decoration: underline;
+        text-underline-offset: 2px;
+      }
+      .beams-cb-link.is-excellent { color: var(--beams-sage); }
+      .beams-cb-link.is-good { color: var(--beams-cobalt); }
+      .beams-cb-link.is-mixed { color: var(--beams-warning); }
+      .beams-cb-link.is-low { color: var(--beams-danger); }
+      .beams-cb-link.is-insufficient {
+        color: var(--beams-muted);
+        font-weight: 400;
       }
       .beams-capacity strong {
         display: block;
@@ -7340,6 +7652,9 @@
       .beams-detail p {
         margin: 3px 0 0;
         overflow-wrap: anywhere;
+      }
+      .beams-detail p.beams-detail-cb {
+        color: var(--beams-subtext);
       }
       .beams-actions {
         display: flex;
